@@ -196,6 +196,52 @@ pub fn digit_sheet() -> Vec<u8> {
 }
 
 /// The icon left behind when all screens are tucked away: click it to bring them back.
+/// The hold-to-confirm ring (thumbstick and trigger holds): `RING_FRAMES` cells side by side,
+/// filling clockwise from the top; shown one cell at a time with texture bounds.
+pub const RING_PX: u32 = 96;
+pub const RING_FRAMES: u32 = 24;
+
+pub fn ring_sheet() -> Vec<u8> {
+    let n = RING_PX as f32;
+    let (c, r_out, r_in) = (n / 2.0, n / 2.0 - 6.0, n / 2.0 - 24.0);
+    let fill = themed(LAVENDER);
+    let track = themed(WHITE);
+    let w = RING_PX * RING_FRAMES;
+    let mut img = vec![0u8; (w * RING_PX * 4) as usize];
+    for f in 0..RING_FRAMES {
+        let p = (f + 1) as f32 / RING_FRAMES as f32;
+        for y in 0..RING_PX {
+            for x in 0..RING_PX {
+                let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                let d = dx.hypot(dy);
+                // the band, with a black outline 3 px wide on both edges
+                let band = (r_out - d).min(d - r_in);
+                if band < -0.5 {
+                    continue;
+                }
+                // clockwise from the top
+                let a = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                let col = if band < 3.0 {
+                    INK
+                } else if a <= p {
+                    fill
+                } else {
+                    track
+                };
+                let alpha = (band + 0.5).clamp(0.0, 1.0);
+                let o = ((y * w + f * RING_PX + x) * 4) as usize;
+                img[o..o + 4].copy_from_slice(&[
+                    col[0] as u8,
+                    col[1] as u8,
+                    col[2] as u8,
+                    (alpha * 255.0) as u8,
+                ]);
+            }
+        }
+    }
+    img
+}
+
 pub const STASH_PX: u32 = 160;
 
 pub fn stash_icon() -> Vec<u8> {
@@ -335,6 +381,27 @@ mod tip_tests {
             for px in img.as_chunks::<4>().0 {
                 let a = px[3] as u32;
                 out.extend([0, 1, 2].map(|k| ((px[k] as u32 * a + 120 * (255 - a)) / 255) as u8));
+            }
+            std::fs::write(p, out).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    #[test]
+    fn ring_fills_up() {
+        let img = super::ring_sheet();
+        let (n, f) = (super::RING_PX, super::RING_FRAMES);
+        assert_eq!(img.len(), (n * f * n * 4) as usize);
+        // top of the band, mid-thickness: filled in the last frame
+        let at = |frame: u32, x: u32, y: u32| ((y * n * f + frame * n + x) * 4) as usize;
+        assert_eq!(img[at(f - 1, n / 2, 20) + 3], 255);
+        if let Ok(p) = std::env::var("RING_PPM") {
+            let mut out = format!("P6\n{} {n}\n255\n", n * f).into_bytes();
+            for px in img.as_chunks::<4>().0 {
+                let a = px[3] as u32;
+                out.extend([0, 1, 2].map(|k| ((px[k] as u32 * a + 90 * (255 - a)) / 255) as u8));
             }
             std::fs::write(p, out).unwrap();
         }

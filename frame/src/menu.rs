@@ -750,11 +750,11 @@ impl Menu {
     /// Where the panel goes the first time: low and to the left, facing you.
     pub fn default_place(hmd: Option<&sys::HmdMatrix34_t>) -> Placement {
         let (eye, fwd) = layout::viewer(hmd);
-        let a = fwd + 0.55; // to the left
+        // straight ahead, a little below eye level
         let pos = [
-            eye[0] + a.sin() * 0.65,
-            eye[1] - 0.3,
-            eye[2] + a.cos() * 0.65,
+            eye[0] + fwd.sin() * 0.7,
+            eye[1] - 0.15,
+            eye[2] + fwd.cos() * 0.7,
         ];
         let mut p = Placement::new(pos, MENU_W_M);
         p.face(eye);

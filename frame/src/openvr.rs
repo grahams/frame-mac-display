@@ -55,6 +55,18 @@ pub struct Actions {
     bring: VRActionHandle_t,
     menu: VRActionHandle_t,
     hands: [VRInputValueHandle_t; 2],
+    /// What SteamVR last said about the actions (logged when it changes, to diagnose input).
+    status: std::cell::RefCell<String>,
+}
+
+impl Actions {
+    fn log_status(&self, s: String) {
+        let mut last = self.status.borrow_mut();
+        if *last != s {
+            tracing::info!("controller actions: {s}");
+            *last = s;
+        }
+    }
 }
 
 /// What each hand (left, right) is doing with this app's actions.
@@ -297,6 +309,7 @@ impl Vr {
                 handle("/user/hand/left", src_f)?,
                 handle("/user/hand/right", src_f)?,
             ],
+            status: Default::default(),
         })
     }
 
@@ -325,10 +338,12 @@ impl Vr {
                 sets.len() as u32
             )
         );
+        let mut status = format!("sets on: bring {bring} menu {menu}; update {e}");
         if e != 0 {
+            a.log_status(status);
             return [HandInput::default(); 2];
         }
-        let held = |action: u64, hand: u64| {
+        let mut held = |action: u64, hand: u64, what: &str| {
             let mut d: InputDigitalActionData_t = unsafe { std::mem::zeroed() };
             let e = call!(
                 self.input,
@@ -339,12 +354,23 @@ impl Vr {
                     hand
                 )
             );
+            status += &format!("; {what}: err {e} active {}", d.bActive);
             e == 0 && d.bActive && d.bState
         };
-        a.hands.map(|h| HandInput {
-            bring: held(a.bring, h),
-            menu: held(a.menu, h),
-        })
+        let out = [0, 1].map(|k| HandInput {
+            bring: held(
+                a.bring,
+                a.hands[k],
+                if k == 0 { "L stick" } else { "R stick" },
+            ),
+            menu: held(
+                a.menu,
+                a.hands[k],
+                if k == 0 { "L trigger" } else { "R trigger" },
+            ),
+        });
+        a.log_status(status);
+        out
     }
 
     /// A hand controller's device index (for its pose).

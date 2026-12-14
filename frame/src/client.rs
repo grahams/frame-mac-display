@@ -57,8 +57,10 @@ const BAR_FADED: f32 = 0.03;
 /// Thumbstick on a screen: radians around you, and metres up, per unit of stick per event.
 const STICK_TURN: f32 = 0.008;
 const STICK_LIFT: f32 = 0.006;
-/// Hold the trigger this long, pointing at empty space, to bring the menu to you.
-const SUMMON_HOLD: Duration = Duration::from_millis(600);
+/// Hold the thumbstick in (screens to you) or the trigger at empty space (the menu to you)
+/// this long; a ring fills meanwhile.
+const HOLD: Duration = Duration::from_millis(800);
+const RING_W_M: f32 = 0.06;
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
@@ -1748,12 +1750,10 @@ fn show(
         vr.show(stash)?;
     }
     // The menu: computers on the network, sessions, connect / disconnect.
-    let mut menu = Menu::new(
-        &vr,
-        layouts
-            .menu
-            .unwrap_or_else(|| Menu::default_place(vr.hmd_pose().as_ref())),
-    )?;
+    // It opens where you're looking (not where it was left); if the headset isn't tracking
+    // yet, it goes there as soon as it is.
+    let mut menu = Menu::new(&vr, Menu::default_place(vr.hmd_pose().as_ref()))?;
+    let mut menu_placed = vr.hmd_pose().is_some();
     let mut hosts: Vec<(String, SocketAddr)> = Vec::new();
     let mut sel_host: Option<String> = layouts.last_host.clone();
     let mut sel_session: Option<usize> =
@@ -1788,8 +1788,19 @@ fn show(
     let mut theme_checked = Instant::now() - Duration::from_secs(60);
     layouts.save(); // older files: written in the sessions format now
     // Thumbstick pressed in, per hand (to see each new press).
-    let mut stick_was = [false; 2];
+    let mut stick_hold: [Option<(Instant, bool)>; 2] = [None, None];
     let mut bring = false;
+    let mut free_why = (false, false);
+    // the hold ring (one at a time), and the cell it shows
+    let ring = vr.create_overlay("frame-mac-display.ring", "Frame Display hold")?;
+    vr.set_width(ring, RING_W_M)?;
+    vr.set_raw_once(
+        ring,
+        &mut crate::art::ring_sheet(),
+        crate::art::RING_PX * crate::art::RING_FRAMES,
+        crate::art::RING_PX,
+    )?;
+    let mut ring_frame: Option<u32> = None;
     // Last time anything was happening; while idle (no screens, nothing pointed at or held)
     // the loop wakes far less often, to save battery.
     let mut lively = Instant::now();
@@ -2430,69 +2441,106 @@ fn show(
             if on_ours || busy {
                 lively = Instant::now();
             }
-            let free = !vr.dashboard_visible() && vr.scene_focus_pid() == 0;
-            // the thumbstick is ours only with no game and the dashboard closed; the trigger
-            // also not while the laser is on our screens or menu (it clicks there)
+            let (dash, scene) = (vr.dashboard_visible(), vr.scene_focus_pid());
+            let free = !dash && scene == 0;
+            if (dash, scene != 0) != free_why {
+                free_why = (dash, scene != 0);
+                info!(
+                    "controller buttons: dashboard open {dash}, game running {}",
+                    scene != 0
+                );
+            }
+            // the thumbstick is ours whenever no game is running (the dashboard doesn't use its
+            // click); the trigger only with the dashboard closed too, and not while the laser
+            // is on our screens or menu (it clicks there)
             let hands = actions
                 .as_ref()
                 .map(|a| {
                     vr.poll_actions(
                         a,
-                        free && !screens.is_empty(),
+                        scene == 0 && !screens.is_empty(),
                         free && layouts.summon && !on_ours && !busy,
                     )
                 })
                 .unwrap_or_default();
-            for (k, h) in hands.iter().enumerate() {
-                let side = if k == 1 { "right" } else { "left" };
-                if h.bring && !stick_was[k] {
-                    info!("controller: {side} thumbstick pressed");
-                }
-                if h.menu && summon[k].is_none() {
-                    info!("controller: {side} trigger held");
-                }
+            if !menu_placed && let Some(h) = vr.hmd_pose() {
+                menu_placed = true;
+                menu.place = Menu::default_place(Some(&h));
+                let _ = vr.set_transform(menu.overlay, &menu.place.transform());
             }
-            for (k, slot) in summon.iter_mut().enumerate() {
-                let buttons = vr
-                    .hand_device(k == 1)
-                    .map(|dev| (dev, hands[k].menu, hands[k].bring));
-                // press a thumbstick in: the screens come to you (not in games)
-                let stick = buttons.is_some_and(|b| b.2);
-                if stick && !stick_was[k] && free && !screens.is_empty() {
-                    info!("thumbstick: bringing the screens to you");
-                    bring = true;
-                }
-                stick_was[k] = stick;
-                if stick || buttons.is_some_and(|b| b.1) {
+            // Holds: the thumbstick brings the screens to you, the trigger (at empty space)
+            // brings the menu. A ring fills while you hold; let go early and nothing happens.
+            let mut ring_want: Option<(f32, [f32; 3])> = None;
+            let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+            for k in 0..2 {
+                let side = if k == 1 { "right" } else { "left" };
+                let pose = vr.hand_device(k == 1).and_then(|d| vr.device_pose(d));
+                let h = hands[k];
+                if h.bring || h.menu {
                     lively = Instant::now();
                 }
-                match buttons.map(|b| (b.0, b.1)) {
-                    Some((dev, true)) => {
-                        let (t0, blank) = *slot.get_or_insert((
-                            Instant::now(),
-                            !on_ours
-                                && !busy
-                                && !vr.dashboard_visible()
-                                && vr.scene_focus_pid() == 0,
-                        ));
-                        if blank
-                            && t0.elapsed() > SUMMON_HOLD
-                            && let Some(c) = vr.device_pose(dev)
-                        {
-                            // 60 cm out along the controller, where it points
-                            let pos = [0, 1, 2].map(|i| c.m[i][3] - c.m[i][2] * 0.6);
-                            menu.move_to(&vr, pos);
+                // thumbstick: ring at the controller
+                if h.bring && scene == 0 && !screens.is_empty() {
+                    let (t0, done) = *stick_hold[k].get_or_insert_with(|| {
+                        info!("controller: {side} thumbstick pressed");
+                        (Instant::now(), false)
+                    });
+                    let p = t0.elapsed().as_secs_f32() / HOLD.as_secs_f32();
+                    if !done && p >= 1.0 {
+                        info!("thumbstick held: bringing the screens to you");
+                        bring = true;
+                        stick_hold[k] = Some((t0, true));
+                    } else if !done && let Some(c) = &pose {
+                        let at = [0, 1, 2].map(|i| c.m[i][3] + c.m[i][1] * 0.07 - c.m[i][2] * 0.03);
+                        ring_want = Some((p, at));
+                    }
+                } else {
+                    stick_hold[k] = None;
+                }
+                // trigger at empty space: ring where the menu will appear
+                if h.menu {
+                    let (t0, blank) = *summon[k].get_or_insert_with(|| {
+                        info!("controller: {side} trigger held");
+                        (Instant::now(), !on_ours && !busy && free)
+                    });
+                    let p = t0.elapsed().as_secs_f32() / HOLD.as_secs_f32();
+                    if blank && let Some(c) = &pose {
+                        // 60 cm out along the controller, where it points
+                        let at = [0, 1, 2].map(|i| c.m[i][3] - c.m[i][2] * 0.6);
+                        if p >= 1.0 {
+                            menu.move_to(&vr, at);
                             menu_focus = Instant::now() + Duration::from_secs(2);
                             layouts.menu = Some(menu.place);
                             dirty_since.get_or_insert(Instant::now());
-                            info!(
-                                "menu brought to the {} controller",
-                                if k == 1 { "right" } else { "left" }
-                            );
-                            *slot = Some((t0, false)); // once per hold
+                            info!("menu brought to the {side} controller");
+                            summon[k] = Some((t0, false)); // once per hold
+                        } else if ring_want.is_none_or(|r| r.0 < p) {
+                            ring_want = Some((p, at));
                         }
                     }
-                    _ => *slot = None,
+                } else {
+                    summon[k] = None;
+                }
+            }
+            // a quick press shows no ring; it appears once the hold has begun
+            match ring_want.filter(|r| r.0 > 0.15) {
+                Some((p, at)) => {
+                    let f = ((p * crate::art::RING_FRAMES as f32) as u32)
+                        .min(crate::art::RING_FRAMES - 1);
+                    if ring_frame != Some(f) {
+                        let n = crate::art::RING_FRAMES as f32;
+                        vr.set_texture_bounds(ring, f as f32 / n, 0.0, (f + 1) as f32 / n, 1.0);
+                        ring_frame = Some(f);
+                    }
+                    let mut rp = Placement::new(at, RING_W_M);
+                    rp.face(eye);
+                    let _ = vr.set_transform(ring, &rp.transform());
+                    let _ = vr.show(ring);
+                }
+                None => {
+                    if ring_frame.take().is_some() {
+                        vr.hide(ring);
+                    }
                 }
             }
             if bring {
@@ -2589,6 +2637,7 @@ fn show(
     vr.destroy_overlay(stash);
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);
+    vr.destroy_overlay(ring);
     if dirty_since.is_some() {
         layouts.save();
     }

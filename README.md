@@ -53,10 +53,11 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
 ## Using it
 
-**The menu in VR** floats where you left it. Drag its header (the grip dots) to move it. It
-opens while you point at it and folds down to one line when you point away. Hold the trigger
-while pointing at empty space and the menu comes to where you point; press either thumbstick in
-to bring the screens to you (neither while a game is running). Both are SteamVR input actions
+**The menu in VR** opens in front of you when the app starts. Drag its header (the grip dots)
+to move it. It opens while you point at it and folds down to one line when you point away. Hold
+the trigger while pointing at empty space and the menu comes to where you point; hold either
+thumbstick in to bring the screens to you (neither while a game is running). A ring fills while
+you hold; let go before it's full and nothing happens. Both are SteamVR input actions
 of their own, so they can be rebound in SteamVR's controller settings.
 - **Computer:** the Macs found on your network.
 - **Session:** a saved setup: where every screen goes, plus how many virtual displays the Mac
