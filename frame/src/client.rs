@@ -50,8 +50,8 @@ const STASH_W_M: f32 = 0.09;
 const BAR_FADE: Duration = Duration::from_millis(250);
 /// The bar turns solid while you point at it, and fades back this long after.
 const BAR_LINGER: Duration = Duration::from_millis(1200);
-/// How visible a faded bar stays (enough to find it with the laser).
-const BAR_FADED: f32 = 0.15;
+/// How visible a faded bar stays: almost nothing (it still catches the laser).
+const BAR_FADED: f32 = 0.03;
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
@@ -303,6 +303,11 @@ struct Screen {
     /// Bar fade: current alpha, and whether the bars always stay (shown in the bar image).
     bar_alpha: f32,
     pinned: bool,
+    /// Tooltip: which label the laser's button wants, which one is up, and its overlay
+    /// (made on the first hover; one image of every label, switched by texture bounds).
+    tip_want: Option<usize>,
+    tip_shown: Option<usize>,
+    tip: Option<OverlayHandle>,
     /// Size readout (diagonal in inches): four cells of the digit sheet, shown while resizing.
     /// Created on the first resize, so connecting doesn't upload them for every screen.
     size_cells: Option<[OverlayHandle; 4]>,
@@ -318,6 +323,60 @@ struct Screen {
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
 ///   [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
+/// The tooltip for the bar button under `x` (bar pixels), if any.
+fn tip_for(x: f32, removable: bool, pinned: bool) -> Option<usize> {
+    use crate::art::tip;
+    let within = |(x0, x1): (f32, f32)| x >= x0 && x <= x1;
+    Some(if within(ZONE_MINUS) {
+        tip::SMALLER
+    } else if within(ZONE_PLUS) {
+        tip::BIGGER
+    } else if within(ZONE_GRIP) {
+        tip::MOVE
+    } else if within(ZONE_TURN) {
+        tip::TURN
+    } else if within(ZONE_CURVE) {
+        tip::CURVE
+    } else if within(ZONE_ALL) {
+        tip::MOVE_ALL
+    } else if within(ZONE_BARS) {
+        if pinned {
+            tip::FADE_BARS
+        } else {
+            tip::PIN_BARS
+        }
+    } else if within(ZONE_STASH) {
+        tip::TUCK
+    } else if removable && within(ZONE_ROTATE) {
+        tip::ROTATE
+    } else if within(ZONE_ADD) {
+        tip::ADD
+    } else if removable && within(ZONE_REMOVE) {
+        tip::REMOVE
+    } else {
+        return None;
+    })
+}
+
+/// Middle of the button a tooltip belongs to, in bar pixels.
+fn tip_zone_mid(k: usize) -> f32 {
+    use crate::art::tip;
+    let z = match k {
+        tip::SMALLER => ZONE_MINUS,
+        tip::BIGGER => ZONE_PLUS,
+        tip::MOVE => ZONE_GRIP,
+        tip::TURN => ZONE_TURN,
+        tip::CURVE => ZONE_CURVE,
+        tip::MOVE_ALL => ZONE_ALL,
+        tip::FADE_BARS | tip::PIN_BARS => ZONE_BARS,
+        tip::TUCK => ZONE_STASH,
+        tip::ROTATE => ZONE_ROTATE,
+        tip::ADD => ZONE_ADD,
+        _ => ZONE_REMOVE,
+    };
+    (z.0 + z.1) / 2.0
+}
+
 /// `pinned`: bars always shown (the bars button shows an open eye) or fading (struck through).
 fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
@@ -757,6 +816,9 @@ impl Screen {
             bar_shown: true,
             bar_alpha: 1.0,
             pinned: false,
+            tip_want: None,
+            tip_shown: None,
+            tip: None,
             size_cells: None,
             last_resize: None,
             scroll_in: 0.0,
@@ -813,6 +875,60 @@ impl Screen {
             };
             vr.set_alpha(self.bar, self.bar_alpha);
         }
+    }
+
+    /// Show the pointed-at button's tooltip just under the bar.
+    fn update_tip(&mut self, vr: &Vr, hidden: bool) {
+        let want = if hidden || self.drag.is_some() || self.group_device.is_some() {
+            None
+        } else {
+            self.tip_want
+        };
+        if want == self.tip_shown {
+            return;
+        }
+        if want.is_some() && self.tip.is_none() {
+            let made = (|| -> Result<OverlayHandle> {
+                let h = vr.create_overlay(
+                    &format!("frame-mac-display.tip.{}", self.info.id),
+                    &format!("{} tooltip", self.info.name),
+                )?;
+                let (tw, th) = crate::art::TIP_PX;
+                vr.set_width(h, tw as f32 * BAR_W_M / BAR_PX.0 as f32)?;
+                // uploaded once; each label is a row, picked with texture bounds
+                vr.set_raw_once(
+                    h,
+                    &mut crate::art::tooltip_sheet(),
+                    tw,
+                    th * crate::art::TIPS as u32,
+                )?;
+                Ok(h)
+            })();
+            match made {
+                Ok(h) => self.tip = Some(h),
+                Err(e) => {
+                    warn!("tooltip: {e:#}");
+                    self.tip_want = None;
+                    return;
+                }
+            }
+        }
+        let Some(h) = self.tip else { return };
+        match want {
+            Some(k) => {
+                let n = crate::art::TIPS as f32;
+                vr.set_texture_bounds(h, 0.0, k as f32 / n, 1.0, (k + 1) as f32 / n);
+                // centred under the button, just below the bar
+                let x = (tip_zone_mid(k) / BAR_PX.0 as f32 - 0.5) * BAR_W_M;
+                let bar_h = BAR_W_M * BAR_PX.1 as f32 / BAR_PX.0 as f32;
+                let tip_h = crate::art::TIP_PX.1 as f32 * BAR_W_M / BAR_PX.0 as f32;
+                let y = -(self.height_m() / 2.0 + 0.02 + bar_h + 0.008 + tip_h / 2.0);
+                let _ = vr.set_transform(h, &self.place.pose([x, y, 0.015]));
+                let _ = vr.show(h);
+            }
+            None => vr.hide(h),
+        }
+        self.tip_shown = want;
     }
 
     /// The size readout: the diagonal in inches, in the middle of the screen, while resizing.
@@ -1043,8 +1159,27 @@ impl Screen {
         }
         let removable = self.info.kind == proto::DisplayKind::Virtual;
         while let Some(ev) = vr.poll_overlay_event(self.bar) {
-            self.last_hover = Instant::now();
             let t = ev.eventType;
+            // Only the laser's own events mean "pointed at": SteamVR also sends every overlay
+            // background events (haptics, focus changes, ...).
+            if matches!(
+                t,
+                sys::EVREventType_EVREventType_VREvent_MouseMove
+                    | sys::EVREventType_EVREventType_VREvent_MouseEnter
+                    | sys::EVREventType_EVREventType_VREvent_MouseButtonDown
+                    | sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                    | sys::EVREventType_EVREventType_VREvent_ScrollSmooth
+                    | sys::EVREventType_EVREventType_VREvent_ScrollDiscrete
+            ) {
+                self.last_hover = Instant::now();
+            }
+            if t == sys::EVREventType_EVREventType_VREvent_MouseMove
+                || t == sys::EVREventType_EVREventType_VREvent_MouseEnter
+            {
+                self.tip_want = tip_for(unsafe { ev.data.mouse }.x, removable, self.pinned);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseLeave {
+                self.tip_want = None;
+            }
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
                 let x = unsafe { ev.data.mouse }.x;
                 let within = |(x0, x1): (f32, f32)| x >= x0 - 4.0 && x <= x1 + 4.0;
@@ -1185,7 +1320,7 @@ impl Screen {
         vr.destroy_overlay(self.overlay);
         vr.destroy_overlay(self.bar);
         vr.destroy_overlay(self.badge);
-        for c in self.size_cells.into_iter().flatten() {
+        for c in self.size_cells.into_iter().flatten().chain(self.tip) {
             vr.destroy_overlay(c);
         }
         self.conv.destroy(gpu);
@@ -1585,6 +1720,7 @@ fn show(
                 s.show_badge(&vr, arranging && !hidden);
                 s.update_bar(&vr, arranging, hidden, frame_dt);
                 s.update_size(&vr, hidden);
+                s.update_tip(&vr, hidden);
             }
             if let Some(g) = &mut group
                 && let Some(c) = vr.device_pose(g.device)

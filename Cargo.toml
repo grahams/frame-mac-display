@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/proto", "crates/net", "frame", "mac"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/roylet/frame-mac-display"

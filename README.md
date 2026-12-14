@@ -57,7 +57,7 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 - **Open at Login, Show Log.**
 
 **In VR,** point the laser at a screen to use it as a mouse (trigger clicks, the thumbstick
-scrolls). Under each screen is its control bar, faded until you point at it. Its buttons, from left to right:
+scrolls). Under each screen is its control bar, faded almost to nothing until you point at it. Point at a button to see what it does. Its buttons, from left to right:
 
 | Button | What it does |
 | --- | --- |

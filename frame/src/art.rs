@@ -192,3 +192,76 @@ mod tests {
         }
     }
 }
+
+/// Tooltip labels, one row each in `tooltips.mask` (rendered by
+/// packaging/icon/make_tooltips.py, same order).
+pub const TIP_PX: (u32, u32) = (420, 64);
+pub const TIPS: usize = 12;
+pub mod tip {
+    pub const SMALLER: usize = 0;
+    pub const BIGGER: usize = 1;
+    pub const MOVE: usize = 2;
+    pub const TURN: usize = 3;
+    pub const CURVE: usize = 4;
+    pub const MOVE_ALL: usize = 5;
+    pub const FADE_BARS: usize = 6;
+    pub const PIN_BARS: usize = 7;
+    pub const TUCK: usize = 8;
+    pub const ROTATE: usize = 9;
+    pub const ADD: usize = 10;
+    pub const REMOVE: usize = 11;
+}
+static TIP_MASK: &[u8] = include_bytes!("../assets/tooltips.mask");
+
+/// All tooltips as one image (rows of TIP_PX): white chips sized to their text, black
+/// outline and hard shadow, black text.
+pub fn tooltip_sheet() -> Vec<u8> {
+    let (w, h) = TIP_PX;
+    let (shadow, border) = (6.0, 4.0);
+    let mut chips = Vec::new();
+    for r in 0..TIPS as u32 {
+        let row = &TIP_MASK[(r * h * w) as usize..((r + 1) * h * w) as usize];
+        let cols = (0..w).filter(|&x| (0..h).any(|y| row[(y * w + x) as usize] > 0));
+        let (x0, x1) = cols.fold((w, 0), |(a, b), x| (a.min(x), b.max(x)));
+        let y0 = (r * h) as f32;
+        chips.push((
+            x0 as f32 - 20.0,
+            y0 + 3.0,
+            x1 as f32 + 20.0,
+            y0 + h as f32 - shadow - 3.0,
+            14.0,
+            WHITE,
+        ));
+    }
+    let mut img = paint(w, h * TIPS as u32, &chips, &[], shadow, border);
+    for (i, &m) in TIP_MASK.iter().enumerate() {
+        if m > 0 {
+            let k = m as f32 / 255.0;
+            for c in 0..3 {
+                img[i * 4 + c] = (img[i * 4 + c] as f32 * (1.0 - k) + INK[c] * k) as u8;
+            }
+        }
+    }
+    img
+}
+
+#[cfg(test)]
+mod tip_tests {
+    #[test]
+    fn tooltips_draw() {
+        assert_eq!(
+            super::TIP_MASK.len(),
+            (super::TIP_PX.0 * super::TIP_PX.1) as usize * super::TIPS
+        );
+        let img = super::tooltip_sheet();
+        if let Ok(p) = std::env::var("TIP_PPM") {
+            let (w, h) = (super::TIP_PX.0, super::TIP_PX.1 * super::TIPS as u32);
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in img.as_chunks::<4>().0 {
+                let a = px[3] as u32;
+                out.extend([0, 1, 2].map(|k| ((px[k] as u32 * a + 120 * (255 - a)) / 255) as u8));
+            }
+            std::fs::write(p, out).unwrap();
+        }
+    }
+}

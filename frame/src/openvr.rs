@@ -214,7 +214,10 @@ impl Vr {
     }
 
     pub fn set_alpha(&self, h: OverlayHandle, alpha: f32) {
-        call!(self.overlay, SetOverlayAlpha(h, alpha));
+        let e = call!(self.overlay, SetOverlayAlpha(h, alpha));
+        if e != 0 {
+            tracing::warn!("SetOverlayAlpha({alpha}): EVROverlayError {e}");
+        }
     }
 
     pub fn set_width(&self, h: OverlayHandle, meters: f32) -> Result<()> {
