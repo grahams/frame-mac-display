@@ -40,8 +40,9 @@ Everything goes into your home folder; the system isn't touched.
 
 **There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts and shows
 its menu. On the Mac, tick **Open at Login** in the menu so its side is always there too. To
-close Frame Display, open the SteamVR dashboard, click **+**, then **Frame Display**. Click it
-again to open it. It comes back by itself the next time SteamVR starts.
+close Frame Display, tap the × next to Connect in its menu. To open it again, or to bring its
+menu in front of you while it runs, open the SteamVR dashboard, click **+**, then **Frame
+Display**. It comes back by itself the next time SteamVR starts.
 
 - **Steam library entry (optional):** stop Steam first, then run
   `python3 ~/.local/share/frame-mac-display/steam_shortcut.py` (`--remove` takes it out again).
@@ -55,11 +56,10 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
 **The menu in VR** opens in front of you when the app starts. Drag its header (the grip dots)
 to move it; the × next to Connect turns the app off (start it again from the dashboard's + menu,
-or it starts with SteamVR next time). It opens while you point at it and folds down to one line when you point away. Hold
-the trigger while pointing at empty space and the menu comes to where you point; hold either
-thumbstick in to bring the screens to you (neither while a game is running). A ring fills while
-you hold; let go before it's full and nothing happens. Both are SteamVR input actions
-of their own, so they can be rebound in SteamVR's controller settings.
+or it starts with SteamVR next time). It opens while you point at it and folds down to one line
+when you point away. Lost it? Dashboard → **+** → **Frame Display** brings it in front of you.
+Everything is done with the laser: the controller buttons on their own (pointing at nothing)
+don't reach the app.
 - **Computer:** the Macs found on your network.
 - **Session:** a saved setup: where every screen goes, plus how many virtual displays the Mac
   has and which are portrait. Pick one, or **New session**, then **Connect**. Tapping another
@@ -70,8 +70,7 @@ of their own, so they can be rebound in SteamVR's controller settings.
   removing a screen re-arranges them; moving one yourself switches back to arranging by hand.
 - **Settings:**
   - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
-  - *Headset:* control bars fading or always shown, theme, holding the trigger for the menu,
-    and starting with SteamVR.
+  - *Headset:* control bars fading or always shown, theme, and starting with SteamVR.
 - **Theme:** *Auto* follows the Mac's light or dark mode while connected, otherwise the
   headset's own preference, otherwise the time of day (dark from 7 pm to 7 am). Or pick
   *Light* or *Dark*.

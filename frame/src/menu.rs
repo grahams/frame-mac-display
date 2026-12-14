@@ -133,7 +133,6 @@ pub struct View {
     /// The Mac's settings (while connected).
     pub mac: Option<HostSettings>,
     pub bars_pinned: bool,
-    pub summon: bool,
     /// None: unknown.
     pub autostart: Option<bool>,
     /// Drawn dark (also makes the panel redraw when it flips).
@@ -166,7 +165,6 @@ pub enum Hit {
     Resolution,
     Quality,
     Bars,
-    Summon,
     Autostart,
     Theme,
     /// Open the presets page; pick one (index into `layout::Preset::ALL`); arrange by hand.
@@ -680,16 +678,6 @@ fn settings_page(
         Hit::Bars,
     );
     setting(chips, hits, labels, y, "Theme", &v.theme, false, Hit::Theme);
-    setting(
-        chips,
-        hits,
-        labels,
-        y,
-        "Hold trigger for menu",
-        onoff(v.summon),
-        v.summon,
-        Hit::Summon,
-    );
     let auto = v.autostart.map_or("?", onoff);
     setting(
         chips,
@@ -776,14 +764,6 @@ impl Menu {
         p.face(eye);
         p.pitch = 0.35; // tipped back a little, like a lectern
         p
-    }
-
-    /// Bring the panel to `pos` (facing you).
-    pub fn move_to(&mut self, vr: &Vr, pos: [f32; 3]) {
-        let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
-        self.place.pos = pos;
-        self.place.face(eye);
-        let _ = vr.set_transform(self.overlay, &self.place.transform());
     }
 
     /// Redraw if what it shows changed (throttled), and show it.
@@ -910,7 +890,6 @@ mod tests {
                 quality: 0,
             }),
             bars_pinned: false,
-            summon: true,
             autostart: Some(true),
             dark: false,
             headset_only: true,

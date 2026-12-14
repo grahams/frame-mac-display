@@ -32,22 +32,6 @@ fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some("selftest") => selftest::run(&args[1..]),
         #[cfg(target_os = "linux")]
-        Some("probe-input") => {
-            // Dev aid: what this app can see of the controllers (summoning the menu).
-            let vr = openvr::Vr::init_overlay()?;
-            let actions = vr.load_actions(&client::input_dir())?;
-            for _ in 0..40 {
-                println!(
-                    "hands {:?}  scene pid {}  dashboard {}",
-                    vr.poll_actions(&actions, true, true),
-                    vr.scene_focus_pid(),
-                    vr.dashboard_visible()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            Ok(())
-        }
-        #[cfg(target_os = "linux")]
         Some("play") => play::run(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("connect") => client::run(&args[1..]),
@@ -77,15 +61,20 @@ fn launch() -> Result<()> {
         .args(["--user", "is-active", "--quiet", UNIT])
         .status()
         .is_ok_and(|s| s.success());
-    let verb = if active { "stop" } else { "start" };
+    // Already running: bring its menu in front of you (the menu's × turns it off).
+    let args: &[&str] = if active {
+        &["--user", "kill", "-s", "USR1", UNIT]
+    } else {
+        &["--user", "start", UNIT]
+    };
     let st = std::process::Command::new("systemctl")
-        .args(["--user", verb, UNIT])
+        .args(args)
         .status()?;
-    anyhow::ensure!(st.success(), "systemctl --user {verb} {UNIT} failed");
+    anyhow::ensure!(st.success(), "systemctl {args:?} failed");
     eprintln!(
         "frame-display: {}",
         if active {
-            "screens closed"
+            "menu brought to you"
         } else {
             "screens opening"
         }

@@ -518,9 +518,6 @@ pub struct Layouts {
     /// Where the menu panel was left.
     #[serde(default)]
     pub menu: Option<Placement>,
-    /// Holding the trigger at empty space brings the menu (setting).
-    #[serde(default = "yes")]
-    pub summon: bool,
     /// The active session's preset (None: arranged by hand).
     #[serde(default)]
     pub preset: Option<Preset>,
@@ -531,10 +528,6 @@ pub struct Layouts {
 
 fn auto() -> String {
     "auto".into()
-}
-
-fn yes() -> bool {
-    true
 }
 
 fn now_secs() -> u64 {
@@ -564,7 +557,6 @@ impl Default for Layouts {
             sessions: Vec::new(),
             active: None,
             menu: None,
-            summon: true,
             theme: auto(),
             preset: None,
         }

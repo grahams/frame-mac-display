@@ -57,10 +57,6 @@ const BAR_FADED: f32 = 0.03;
 /// Thumbstick on a screen: radians around you, and metres up, per unit of stick per event.
 const STICK_TURN: f32 = 0.008;
 const STICK_LIFT: f32 = 0.006;
-/// Hold the thumbstick in (screens to you) or the trigger at empty space (the menu to you)
-/// this long; a ring fills meanwhile.
-const HOLD: Duration = Duration::from_millis(800);
-const RING_W_M: f32 = 0.06;
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
@@ -328,10 +324,11 @@ fn night() -> bool {
     !(7..19).contains(&hour)
 }
 
-/// Where the controller action manifest and default bindings are written.
-pub fn input_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join(".local/share/frame-mac-display/input")
+/// Set by SIGUSR1 (the dashboard entry while the app runs): bring the menu in front of you.
+static MENU_TO_ME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_usr1(_: libc::c_int) {
+    MENU_TO_ME.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the app starts with SteamVR (its user service is enabled). None if unknown.
@@ -1754,6 +1751,9 @@ fn show(
     // yet, it goes there as soon as it is.
     let mut menu = Menu::new(&vr, Menu::default_place(vr.hmd_pose().as_ref()))?;
     let mut menu_placed = vr.hmd_pose().is_some();
+    unsafe {
+        libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t);
+    }
     let mut hosts: Vec<(String, SocketAddr)> = Vec::new();
     let mut sel_host: Option<String> = layouts.last_host.clone();
     let mut sel_session: Option<usize> =
@@ -1774,11 +1774,6 @@ fn show(
     let mut mac_settings: Option<proto::HostSettings> = None;
     let mut autostart = autostart_enabled();
     let mut mac_dark: Option<bool> = None;
-    // the controller actions (thumbstick click, trigger hold); without them the menu still works
-    let actions = vr
-        .load_actions(&input_dir())
-        .map_err(|e| warn!("controller actions unavailable: {e:#}"))
-        .ok();
     let mut headset_only = false;
     // A session picked in the Mac's menu, handled with the menu's own taps.
     let mut mac_pick: Option<Option<u32>> = None;
@@ -1787,25 +1782,10 @@ fn show(
     let headset_look = headset_appearance();
     let mut theme_checked = Instant::now() - Duration::from_secs(60);
     layouts.save(); // older files: written in the sessions format now
-    // Thumbstick pressed in, per hand (to see each new press).
-    let mut stick_hold: [Option<(Instant, bool)>; 2] = [None, None];
     let mut bring = false;
-    let mut free_why = (false, false);
-    // the hold ring (one at a time), and the cell it shows
-    let ring = vr.create_overlay("frame-mac-display.ring", "Frame Display hold")?;
-    vr.set_width(ring, RING_W_M)?;
-    vr.set_raw_once(
-        ring,
-        &mut crate::art::ring_sheet(),
-        crate::art::RING_PX * crate::art::RING_FRAMES,
-        crate::art::RING_PX,
-    )?;
-    let mut ring_frame: Option<u32> = None;
     // Last time anything was happening; while idle (no screens, nothing pointed at or held)
     // the loop wakes far less often, to save battery.
     let mut lively = Instant::now();
-    // Trigger holds per hand (left, right): since when, and whether it began on empty space.
-    let mut summon: [Option<(Instant, bool)>; 2] = [None, None];
     if let Some(a) = direct {
         let i = match sel_session {
             Some(i) => {
@@ -2248,10 +2228,6 @@ fn show(
                         theme_checked = Instant::now() - Duration::from_secs(60);
                         dirty_since.get_or_insert(Instant::now());
                     }
-                    MenuEvent::Tap(Hit::Summon) => {
-                        layouts.summon = !layouts.summon;
-                        dirty_since.get_or_insert(Instant::now());
-                    }
                     MenuEvent::Tap(Hit::Autostart) => {
                         let on = !autostart.unwrap_or(true);
                         set_autostart(on);
@@ -2414,7 +2390,6 @@ fn show(
                     .and_then(|p| layout::Preset::ALL.iter().position(|q| *q == p)),
                 mac: mac_settings.clone(),
                 bars_pinned: layouts.bars_pinned,
-                summon: layouts.summon,
                 autostart,
                 dark: crate::art::dark(),
                 headset_only,
@@ -2428,10 +2403,7 @@ fn show(
                 },
             };
             menu.update(&vr, &view);
-            // Hold the trigger pointing at empty space (no game running, dashboard closed):
-            // the menu comes to where you point.
-            let busy = !layouts.summon
-                || menu.dragging()
+            let busy = menu.dragging()
                 || group.is_some()
                 || icon_drag.is_some()
                 || screens
@@ -2445,107 +2417,15 @@ fn show(
             if on_ours || busy {
                 lively = Instant::now();
             }
-            let (dash, scene) = (vr.dashboard_visible(), vr.scene_focus_pid());
-            let free = !dash && scene == 0;
-            if (dash, scene != 0) != free_why {
-                free_why = (dash, scene != 0);
-                info!(
-                    "controller buttons: dashboard open {dash}, game running {}",
-                    scene != 0
-                );
+            if MENU_TO_ME.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                info!("dashboard entry: menu brought to you");
+                menu_placed = false;
+                menu_focus = Instant::now() + Duration::from_secs(2);
             }
-            // the thumbstick is ours whenever no game is running (the dashboard doesn't use its
-            // click); the trigger only with the dashboard closed too, and not while the laser
-            // is on our screens or menu (it clicks there)
-            let hands = actions
-                .as_ref()
-                .map(|a| {
-                    vr.poll_actions(
-                        a,
-                        scene == 0 && !screens.is_empty(),
-                        free && layouts.summon && !on_ours && !busy,
-                    )
-                })
-                .unwrap_or_default();
             if !menu_placed && let Some(h) = vr.hmd_pose() {
                 menu_placed = true;
                 menu.place = Menu::default_place(Some(&h));
                 let _ = vr.set_transform(menu.overlay, &menu.place.transform());
-            }
-            // Holds: the thumbstick brings the screens to you, the trigger (at empty space)
-            // brings the menu. A ring fills while you hold; let go early and nothing happens.
-            let mut ring_want: Option<(f32, [f32; 3])> = None;
-            let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
-            for k in 0..2 {
-                let side = if k == 1 { "right" } else { "left" };
-                let pose = vr.hand_device(k == 1).and_then(|d| vr.device_pose(d));
-                let h = hands[k];
-                if h.bring || h.menu {
-                    lively = Instant::now();
-                }
-                // thumbstick: ring at the controller
-                if h.bring && scene == 0 && !screens.is_empty() {
-                    let (t0, done) = *stick_hold[k].get_or_insert_with(|| {
-                        info!("controller: {side} thumbstick pressed");
-                        (Instant::now(), false)
-                    });
-                    let p = t0.elapsed().as_secs_f32() / HOLD.as_secs_f32();
-                    if !done && p >= 1.0 {
-                        info!("thumbstick held: bringing the screens to you");
-                        bring = true;
-                        stick_hold[k] = Some((t0, true));
-                    } else if !done && let Some(c) = &pose {
-                        let at = [0, 1, 2].map(|i| c.m[i][3] + c.m[i][1] * 0.07 - c.m[i][2] * 0.03);
-                        ring_want = Some((p, at));
-                    }
-                } else {
-                    stick_hold[k] = None;
-                }
-                // trigger at empty space: ring where the menu will appear
-                if h.menu {
-                    let (t0, blank) = *summon[k].get_or_insert_with(|| {
-                        info!("controller: {side} trigger held");
-                        (Instant::now(), !on_ours && !busy && free)
-                    });
-                    let p = t0.elapsed().as_secs_f32() / HOLD.as_secs_f32();
-                    if blank && let Some(c) = &pose {
-                        // 60 cm out along the controller, where it points
-                        let at = [0, 1, 2].map(|i| c.m[i][3] - c.m[i][2] * 0.6);
-                        if p >= 1.0 {
-                            menu.move_to(&vr, at);
-                            menu_focus = Instant::now() + Duration::from_secs(2);
-                            layouts.menu = Some(menu.place);
-                            dirty_since.get_or_insert(Instant::now());
-                            info!("menu brought to the {side} controller");
-                            summon[k] = Some((t0, false)); // once per hold
-                        } else if ring_want.is_none_or(|r| r.0 < p) {
-                            ring_want = Some((p, at));
-                        }
-                    }
-                } else {
-                    summon[k] = None;
-                }
-            }
-            // a quick press shows no ring; it appears once the hold has begun
-            match ring_want.filter(|r| r.0 > 0.15) {
-                Some((p, at)) => {
-                    let f = ((p * crate::art::RING_FRAMES as f32) as u32)
-                        .min(crate::art::RING_FRAMES - 1);
-                    if ring_frame != Some(f) {
-                        let n = crate::art::RING_FRAMES as f32;
-                        vr.set_texture_bounds(ring, f as f32 / n, 0.0, (f + 1) as f32 / n, 1.0);
-                        ring_frame = Some(f);
-                    }
-                    let mut rp = Placement::new(at, RING_W_M);
-                    rp.face(eye);
-                    let _ = vr.set_transform(ring, &rp.transform());
-                    let _ = vr.show(ring);
-                }
-                None => {
-                    if ring_frame.take().is_some() {
-                        vr.hide(ring);
-                    }
-                }
             }
             if bring {
                 bring = false;
@@ -2641,7 +2521,6 @@ fn show(
     vr.destroy_overlay(stash);
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);
-    vr.destroy_overlay(ring);
     if dirty_since.is_some() {
         layouts.save();
     }

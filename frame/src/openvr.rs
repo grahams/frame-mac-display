@@ -43,57 +43,7 @@ pub struct Vr {
     pub system: &'static VR_IVRSystem_FnTable,
     pub overlay: &'static VR_IVROverlay_FnTable,
     pub compositor: &'static VR_IVRCompositor_FnTable,
-    pub input: &'static VR_IVRInput_FnTable,
 }
-
-/// This app's input actions (SteamVR Input): its own bindings, which SteamVR delivers to an
-/// overlay app like this one (the older controller-state calls don't).
-pub struct Actions {
-    /// Action sets: the thumbstick's and the trigger's, switched on separately.
-    bring_set: VRActionSetHandle_t,
-    menu_set: VRActionSetHandle_t,
-    bring: VRActionHandle_t,
-    menu: VRActionHandle_t,
-    hands: [VRInputValueHandle_t; 2],
-    /// What SteamVR last said about the actions (logged when it changes, to diagnose input).
-    status: std::cell::RefCell<String>,
-}
-
-impl Actions {
-    fn log_status(&self, s: String) {
-        let mut last = self.status.borrow_mut();
-        if *last != s {
-            tracing::info!("controller actions: {s}");
-            *last = s;
-        }
-    }
-}
-
-/// What each hand (left, right) is doing with this app's actions.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct HandInput {
-    /// "Bring screens to me" (thumbstick click by default) is held.
-    pub bring: bool,
-    /// "Menu" (trigger by default) is held.
-    pub menu: bool,
-}
-
-/// The action manifest and default bindings, written next to the app's data on start.
-const INPUT_FILES: [(&str, &str); 4] = [
-    ("actions.json", include_str!("../assets/input/actions.json")),
-    (
-        "bindings_frame_controller.json",
-        include_str!("../assets/input/bindings_frame_controller.json"),
-    ),
-    (
-        "bindings_knuckles.json",
-        include_str!("../assets/input/bindings_knuckles.json"),
-    ),
-    (
-        "bindings_vive_controller.json",
-        include_str!("../assets/input/bindings_vive_controller.json"),
-    ),
-];
 
 macro_rules! call {
     ($table:expr, $f:ident ( $($arg:expr),* )) => {
@@ -158,7 +108,6 @@ impl Vr {
             let system = &*(table(IVRSystem_Version)? as *const VR_IVRSystem_FnTable);
             let overlay = &*(table(IVROverlay_Version)? as *const VR_IVROverlay_FnTable);
             let compositor = &*(table(IVRCompositor_Version)? as *const VR_IVRCompositor_FnTable);
-            let input = &*(table(IVRInput_Version)? as *const VR_IVRInput_FnTable);
             let shutdown = *shutdown;
             Ok(Vr {
                 _lib: lib,
@@ -166,7 +115,6 @@ impl Vr {
                 system,
                 overlay,
                 compositor,
-                input,
             })
         }
     }
@@ -263,125 +211,6 @@ impl Vr {
             vMax: v1,
         };
         call!(self.overlay, SetOverlayTextureBounds(h, &mut b));
-    }
-
-    /// Register this app's input actions (manifest and default bindings under `dir`).
-    pub fn load_actions(&self, dir: &std::path::Path) -> Result<Actions> {
-        std::fs::create_dir_all(dir)?;
-        for (name, text) in INPUT_FILES {
-            std::fs::write(dir.join(name), text)?;
-        }
-        let cs = |s: &str| CString::new(s).unwrap();
-        let manifest = cs(dir.join("actions.json").to_str().context("path")?);
-        let e = call!(
-            self.input,
-            SetActionManifestPath(manifest.as_ptr() as *mut c_char)
-        );
-        if e != 0 {
-            bail!("SetActionManifestPath failed ({e})");
-        }
-        let handle = |what: &str,
-                      f: unsafe extern "C" fn(*mut c_char, *mut u64) -> EVRInputError|
-         -> Result<u64> {
-            let name = cs(what);
-            let mut h = 0u64;
-            let e = unsafe { f(name.as_ptr() as *mut c_char, &mut h) };
-            if e != 0 {
-                bail!("input handle for {what} failed ({e})");
-            }
-            Ok(h)
-        };
-        let set_f = self
-            .input
-            .GetActionSetHandle
-            .context("GetActionSetHandle")?;
-        let act_f = self.input.GetActionHandle.context("GetActionHandle")?;
-        let src_f = self
-            .input
-            .GetInputSourceHandle
-            .context("GetInputSourceHandle")?;
-        Ok(Actions {
-            bring_set: handle("/actions/bring", set_f)?,
-            menu_set: handle("/actions/menu", set_f)?,
-            bring: handle("/actions/bring/in/bring", act_f)?,
-            menu: handle("/actions/menu/in/menu", act_f)?,
-            hands: [
-                handle("/user/hand/left", src_f)?,
-                handle("/user/hand/right", src_f)?,
-            ],
-            status: Default::default(),
-        })
-    }
-
-    /// Read this app's actions for each hand (left, right). An overlay app only gets input
-    /// for action sets it marks global, which then take those buttons from everything else:
-    /// so each set is switched on only while it's wanted (`bring`: the thumbstick; `menu`:
-    /// the trigger), and with neither on the buttons are left alone.
-    pub fn poll_actions(&self, a: &Actions, bring: bool, menu: bool) -> [HandInput; 2] {
-        let global = |set| VRActiveActionSet_t {
-            ulActionSet: set,
-            ulRestrictedToDevice: 0,
-            ulSecondaryActionSet: 0,
-            unPadding: 0,
-            nPriority: k_nActionSetOverlayGlobalPriorityMin,
-        };
-        let mut sets: Vec<VRActiveActionSet_t> = [(bring, a.bring_set), (menu, a.menu_set)]
-            .iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, s)| global(*s))
-            .collect();
-        let e = call!(
-            self.input,
-            UpdateActionState(
-                sets.as_mut_ptr(),
-                std::mem::size_of::<VRActiveActionSet_t>() as u32,
-                sets.len() as u32
-            )
-        );
-        let mut status = format!("sets on: bring {bring} menu {menu}; update {e}");
-        if e != 0 {
-            a.log_status(status);
-            return [HandInput::default(); 2];
-        }
-        let mut held = |action: u64, hand: u64, what: &str| {
-            let mut d: InputDigitalActionData_t = unsafe { std::mem::zeroed() };
-            let e = call!(
-                self.input,
-                GetDigitalActionData(
-                    action,
-                    &mut d,
-                    std::mem::size_of::<InputDigitalActionData_t>() as u32,
-                    hand
-                )
-            );
-            status += &format!("; {what}: err {e} active {}", d.bActive);
-            e == 0 && d.bActive && d.bState
-        };
-        let out = [0, 1].map(|k| HandInput {
-            bring: held(
-                a.bring,
-                a.hands[k],
-                if k == 0 { "L stick" } else { "R stick" },
-            ),
-            menu: held(
-                a.menu,
-                a.hands[k],
-                if k == 0 { "L trigger" } else { "R trigger" },
-            ),
-        });
-        a.log_status(status);
-        out
-    }
-
-    /// A hand controller's device index (for its pose).
-    pub fn hand_device(&self, right: bool) -> Option<u32> {
-        let role = if right {
-            ETrackedControllerRole_ETrackedControllerRole_TrackedControllerRole_RightHand
-        } else {
-            ETrackedControllerRole_ETrackedControllerRole_TrackedControllerRole_LeftHand
-        };
-        let dev = call!(self.system, GetTrackedDeviceIndexForControllerRole(role));
-        (u64::from(dev) != k_unTrackedDeviceIndexInvalid).then_some(dev)
     }
 
     /// The process with the scene focus (a game), or 0.
