@@ -54,6 +54,89 @@ impl Placement {
     }
 }
 
+/// Where the viewer is and which way they face (yaw about +Y, 0 = looking down +Z).
+pub fn viewer(hmd: Option<&HmdMatrix34_t>) -> ([f32; 3], f32) {
+    match hmd {
+        Some(m) => {
+            let m = &m.m;
+            let (fx, fz) = (-m[0][2], -m[2][2]);
+            ([m[0][3], m[1][3], m[2][3]], fx.atan2(fz))
+        }
+        None => ([0.0, 1.4, 0.0], std::f32::consts::PI), // looking down -Z
+    }
+}
+
+/// How far left of straight ahead a point is, in radians (positive = to the left).
+pub fn bearing(eye: [f32; 3], fwd_yaw: f32, pos: [f32; 3]) -> f32 {
+    let a = (pos[0] - eye[0]).atan2(pos[2] - eye[2]) - fwd_yaw;
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// Screens side by side in one curved row centred on where the viewer looks, all at the same
+/// height and distance. `widths` are in left-to-right order.
+pub fn arrange_row(
+    hmd: Option<&HmdMatrix34_t>,
+    widths: &[f32],
+    dist: f32,
+    curvature: &[f32],
+) -> Vec<Placement> {
+    let (eye, fwd_yaw) = viewer(hmd);
+    let gap = 0.05;
+    let total: f32 = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    let mut x = -total / 2.0;
+    widths
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let offset = x + w / 2.0;
+            x += w + gap;
+            let a = fwd_yaw - offset / dist;
+            let mut p = Placement {
+                pos: [
+                    eye[0] + a.sin() * dist,
+                    eye[1] - 0.08,
+                    eye[2] + a.cos() * dist,
+                ],
+                yaw: 0.0,
+                width_m: w,
+                curvature: curvature.get(i).copied().unwrap_or(0.0),
+            };
+            p.face(eye);
+            p
+        })
+        .collect()
+}
+
+/// After a drag: line a screen up with its neighbours when it is nearly level with one
+/// (centre heights within 6 cm) or nearly the same distance away (within 8 cm).
+pub fn snap(p: &mut Placement, others: &[Placement], eye: [f32; 3]) {
+    let dist = |q: &[f32; 3]| (q[0] - eye[0]).hypot(q[2] - eye[2]);
+    if let Some(o) = others
+        .iter()
+        .filter(|o| (o.pos[1] - p.pos[1]).abs() < 0.06)
+        .min_by(|a, b| {
+            (a.pos[1] - p.pos[1])
+                .abs()
+                .total_cmp(&(b.pos[1] - p.pos[1]).abs())
+        })
+    {
+        p.pos[1] = o.pos[1];
+    }
+    let d = dist(&p.pos);
+    if let Some(o) = others
+        .iter()
+        .map(|o| dist(&o.pos))
+        .filter(|od| (od - d).abs() < 0.08)
+        .min_by(|a, b| (a - d).abs().total_cmp(&(b - d).abs()))
+        && d > 0.05
+    {
+        let k = o / d;
+        p.pos[0] = eye[0] + (p.pos[0] - eye[0]) * k;
+        p.pos[2] = eye[2] + (p.pos[2] - eye[2]) * k;
+    }
+    p.face(eye);
+}
+
 /// Default arrangement: a gentle arc around the viewer, the first screen straight ahead and the
 /// others alternating right and left of it.
 pub fn default_placements(
@@ -61,15 +144,8 @@ pub fn default_placements(
     widths: &[f32],
     dist: f32,
 ) -> Vec<Placement> {
-    let (eye, fwd_yaw) = match hmd {
-        Some(m) => {
-            let m = &m.m;
-            let (fx, fz) = (-m[0][2], -m[2][2]);
-            ([m[0][3], m[1][3], m[2][3]], fx.atan2(fz))
-        }
-        None => ([0.0, 1.4, 0.0], std::f32::consts::PI), // looking down -Z
-    };
-    let gap = 0.08;
+    let (eye, fwd_yaw) = viewer(hmd);
+    let gap = 0.05;
     let mut out = Vec::new();
     let (mut right_edge, mut left_edge) = (0.0f32, 0.0f32);
     for (i, &w) in widths.iter().enumerate() {
@@ -91,7 +167,7 @@ pub fn default_placements(
         let a = fwd_yaw - offset / dist;
         let pos = [
             eye[0] + a.sin() * dist,
-            eye[1] - 0.05,
+            eye[1] - 0.08,
             eye[2] + a.cos() * dist,
         ];
         let mut p = Placement {
@@ -168,6 +244,45 @@ mod tests {
             let dot = t[0][2] * to_eye[0] + t[2][2] * to_eye[2];
             assert!(dot > 0.0);
         }
+    }
+
+    #[test]
+    fn arrange_row_left_to_right_level() {
+        let ps = arrange_row(None, &[0.9, 0.9, 0.9], 1.1, &[]);
+        let (eye, fwd) = viewer(None);
+        let b: Vec<f32> = ps.iter().map(|p| bearing(eye, fwd, p.pos)).collect();
+        assert!(b[0] > b[1] && b[1] > b[2], "{b:?}");
+        assert!(b[1].abs() < 1e-4);
+        assert!(ps.iter().all(|p| (p.pos[1] - ps[0].pos[1]).abs() < 1e-6));
+    }
+
+    #[test]
+    fn snap_levels_close_screens() {
+        let eye = [0.0, 1.4, 0.0];
+        let other = Placement {
+            pos: [0.0, 1.3, -1.1],
+            yaw: 0.0,
+            width_m: 1.0,
+            curvature: 0.0,
+        };
+        let mut p = Placement {
+            pos: [1.0, 1.34, -0.5],
+            yaw: 0.0,
+            width_m: 1.0,
+            curvature: 0.0,
+        };
+        snap(&mut p, &[other], eye);
+        assert!((p.pos[1] - 1.3).abs() < 1e-6);
+        let d = p.pos[0].hypot(p.pos[2]);
+        assert!((d - 1.1).abs() < 0.08);
+        let mut far = Placement {
+            pos: [1.0, 2.0, -0.5],
+            yaw: 0.0,
+            width_m: 1.0,
+            curvature: 0.0,
+        };
+        snap(&mut far, &[other], eye);
+        assert_eq!(far.pos[1], 2.0);
     }
 
     #[test]

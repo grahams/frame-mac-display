@@ -25,8 +25,14 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_W_M: f32 = 0.24;
-const BAR_PX: (u32, u32) = (440, 72);
+const BAR_W_M: f32 = 0.30;
+const BAR_PX: (u32, u32) = (600, 72);
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ arrange ]
+const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
+const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
+const ZONE_GRIP: (f32, f32) = (188.0, 500.0);
+const ZONE_ARRANGE: (f32, f32) = (512.0, 592.0);
+const SIZE_STEP: f32 = 1.15;
 
 enum NetEvent {
     Connected(String),
@@ -47,11 +53,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let width_m: f32 = opt(args, "--width-m")
         .map(str::parse)
         .transpose()?
-        .unwrap_or(1.6);
+        .unwrap_or(0.95);
     let dist: f32 = opt(args, "--dist")
         .map(str::parse)
         .transpose()?
-        .unwrap_or(1.3);
+        .unwrap_or(1.1);
     let seconds: Option<f64> = opt(args, "--seconds").map(str::parse).transpose()?;
     let snapshot = opt(args, "--snapshot").map(str::to_owned);
 
@@ -257,58 +263,95 @@ struct Screen {
     pointer: (f32, f32),
 }
 
-/// The grab bar, in the app's neobrutalist style: a yellow pill with a thick black outline,
-/// a hard black shadow down-right and grip marks. Same palette as the app icon.
+/// The bar under each screen, in the app's neobrutalist style (same palette as the icon):
+/// chunky chips with thick black outlines and hard shadows.
+///   [ − ][ + ]  ═══ grip ═══  [ arrange ]
 fn bar_image() -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
     const YELLOW: [f32; 3] = [255.0, 214.0, 10.0];
-    let (w, h) = (BAR_PX.0 as f32, BAR_PX.1 as f32);
-    let shadow = 8.0;
-    let border = 5.0;
-    // pill: segment from cx0 to cx1 at height cy, radius r (leaving room for the shadow)
-    let r = (h - shadow) / 2.0 - 2.0;
-    let (cx0, cx1, cy) = (r + 2.0, w - shadow - r - 2.0, r + 2.0);
-    let pill =
-        |px: f32, py: f32| ((px - px.clamp(cx0, cx1)).powi(2) + (py - cy).powi(2)).sqrt() - r;
+    const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
+    const CYAN: [f32; 3] = [56.0, 200.0, 255.0];
+    let shadow = 6.0;
+    let border = 4.5;
+    let (top, bottom) = (2.0, BAR_PX.1 as f32 - shadow - 2.0);
+    let chips = [
+        (ZONE_MINUS, WHITE, 14.0),
+        (ZONE_PLUS, WHITE, 14.0),
+        (ZONE_GRIP, YELLOW, 32.0),
+        (ZONE_ARRANGE, CYAN, 14.0),
+    ];
+    // signed distance to a rounded rectangle
+    let rrect = |px: f32, py: f32, (x0, x1): (f32, f32), r: f32| {
+        let (cx, cy, hx, hy) = (
+            (x0 + x1) / 2.0,
+            (top + bottom) / 2.0,
+            (x1 - x0) / 2.0,
+            (bottom - top) / 2.0,
+        );
+        let (qx, qy) = ((px - cx).abs() - (hx - r), (py - cy).abs() - (hy - r));
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    };
     let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
+    let cy = (top + bottom) / 2.0;
+    let mid = |(x0, x1): (f32, f32)| (x0 + x1) / 2.0;
+    // glyphs, as unions of boxes: (centre x, centre y, half w, half h)
+    let mut glyph: Vec<(f32, f32, f32, f32)> = vec![
+        (mid(ZONE_MINUS), cy, 15.0, 4.0),
+        (mid(ZONE_PLUS), cy, 15.0, 4.0),
+        (mid(ZONE_PLUS), cy, 4.0, 15.0),
+    ];
+    for i in 0..3 {
+        glyph.push((mid(ZONE_GRIP) + (i as f32 - 1.0) * 16.0, cy, 3.0, 12.0));
+    }
+    // arrange: three little screens side by side
+    for i in 0..3 {
+        let h = if i == 1 { 10.0 } else { 8.0 };
+        glyph.push((mid(ZONE_ARRANGE) + (i as f32 - 1.0) * 17.0, cy, 6.5, h));
+    }
     let mut img = vec![0u8; (BAR_PX.0 * BAR_PX.1 * 4) as usize];
     for y in 0..BAR_PX.1 {
         for x in 0..BAR_PX.0 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = pill(px, py);
-            let a_shadow = cov(pill(px - shadow, py - shadow));
-            let a_body = cov(d);
-            // inside the body: yellow, black within `border` of the edge, grip marks in the middle
-            let grip = (0..3).any(|i| {
-                let gx = (cx0 + cx1) / 2.0 + (i as f32 - 1.0) * 18.0;
-                (px - gx).abs() < 3.0 && (py - cy).abs() < r * 0.45
-            });
-            let inner = cov(d + border);
-            let mut c = [0.0f32; 3];
-            for k in 0..3 {
-                c[k] = if grip {
-                    INK[k]
-                } else {
-                    INK[k] + (YELLOW[k] - INK[k]) * inner
-                };
-            }
-            let a = a_body + a_shadow * (1.0 - a_body);
-            let o = ((y * BAR_PX.0 + x) * 4) as usize;
-            // premultiply-free blend: body over shadow (both opaque colours)
-            let rgb = if a > 0.0 {
-                [0, 1, 2].map(|k| (c[k] * a_body + INK[k] * a_shadow * (1.0 - a_body)) / a)
-            } else {
-                [0.0; 3]
+            // composite back to front: shadows, then each chip (outline, fill), then glyphs
+            let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
+            let mut over = |col: [f32; 3], k: f32| {
+                let na = k + a * (1.0 - k);
+                if na > 0.0 {
+                    for i in 0..3 {
+                        c[i] = (col[i] * k + c[i] * a * (1.0 - k)) / na;
+                    }
+                }
+                a = na;
             };
-            img[o..o + 4].copy_from_slice(&[
-                rgb[0] as u8,
-                rgb[1] as u8,
-                rgb[2] as u8,
-                (a * 255.0) as u8,
-            ]);
+            for &(z, _, r) in &chips {
+                over(INK, cov(rrect(px - shadow, py - shadow, z, r)));
+            }
+            for &(z, fill, r) in &chips {
+                let d = rrect(px, py, z, r);
+                over(INK, cov(d));
+                over(fill, cov(d + border));
+            }
+            for &(gx, gy, hw, hh) in &glyph {
+                let (qx, qy) = ((px - gx).abs() - hw, (py - gy).abs() - hh);
+                over(INK, cov(qx.max(qy)));
+            }
+            let o = ((y * BAR_PX.0 + x) * 4) as usize;
+            img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
         }
     }
     img
+}
+
+/// What the laser did to a screen this frame.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Action {
+    None,
+    /// Size or curve changed: save it.
+    Changed,
+    /// A drag ended: snap to neighbours, then save.
+    Dropped,
+    /// The arrange button: put every screen in a tidy row.
+    Arrange,
 }
 
 impl Screen {
@@ -430,13 +473,13 @@ impl Screen {
         }
     }
 
-    /// Laser input. Returns true if the placement changed (to save it).
+    /// Laser input on the screen (forwarded to the Mac) and its bar (move, resize, arrange).
     fn handle_input(
         &mut self,
         vr: &Vr,
         ctl: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
-    ) -> bool {
-        let mut changed = false;
+    ) -> Action {
+        let mut action = Action::None;
         let (w, h) = (self.info.width as f32, self.info.height as f32);
         let id = self.info.id;
         while let Some(ev) = vr.poll_overlay_event(self.overlay) {
@@ -483,31 +526,47 @@ impl Screen {
         while let Some(ev) = vr.poll_overlay_event(self.bar) {
             let t = ev.eventType;
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
-                let dev = ev.trackedDeviceIndex;
-                if let Some(c) = vr.device_pose(dev) {
-                    let c = c.m;
-                    let rel = [
-                        self.place.pos[0] - c[0][3],
-                        self.place.pos[1] - c[1][3],
-                        self.place.pos[2] - c[2][3],
-                    ];
-                    // Rᵀ · rel: the screen centre in the controller's own frame.
-                    let offset = [0, 1, 2].map(|i| (0..3).map(|r| c[r][i] * rel[r]).sum());
-                    self.drag = Some(Drag {
-                        device: dev,
-                        offset,
-                    });
+                let x = unsafe { ev.data.mouse }.x;
+                let within = |(x0, x1): (f32, f32)| x >= x0 - 4.0 && x <= x1 + 4.0;
+                if within(ZONE_MINUS) || within(ZONE_PLUS) {
+                    let k = if within(ZONE_PLUS) {
+                        SIZE_STEP
+                    } else {
+                        1.0 / SIZE_STEP
+                    };
+                    self.place.width_m = (self.place.width_m * k).clamp(0.3, 4.0);
+                    let _ = self.apply_placement(vr);
+                    action = action.max(Action::Changed);
+                } else if within(ZONE_ARRANGE) {
+                    action = Action::Arrange;
+                } else {
+                    let dev = ev.trackedDeviceIndex;
+                    if let Some(c) = vr.device_pose(dev) {
+                        let c = c.m;
+                        let rel = [
+                            self.place.pos[0] - c[0][3],
+                            self.place.pos[1] - c[1][3],
+                            self.place.pos[2] - c[2][3],
+                        ];
+                        // Rᵀ · rel: the screen centre in the controller's own frame.
+                        let offset = [0, 1, 2].map(|i| (0..3).map(|r| c[r][i] * rel[r]).sum());
+                        self.drag = Some(Drag {
+                            device: dev,
+                            offset,
+                        });
+                    }
                 }
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                 && self.drag.take().is_some()
             {
-                changed = true;
+                action = action.max(Action::Dropped);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
+                // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
-                self.place.width_m = (self.place.width_m * (1.0 + s.ydelta * 0.04)).clamp(0.3, 6.0);
+                self.place.width_m = (self.place.width_m * (1.0 + s.ydelta * 0.04)).clamp(0.3, 4.0);
                 self.place.curvature = (self.place.curvature + s.xdelta * 0.01).clamp(0.0, 0.5);
                 let _ = self.apply_placement(vr);
-                changed = true;
+                action = action.max(Action::Changed);
             }
         }
         if let Some(d) = &self.drag
@@ -521,7 +580,7 @@ impl Screen {
             }
             let _ = self.apply_placement(vr);
         }
-        changed
+        action
     }
 
     fn destroy(self, vr: &Vr, gpu: &Gpu) {
@@ -614,12 +673,53 @@ fn show(
                     }
                 }
             }
-            for s in screens.iter_mut() {
-                s.check_stuck(&ctl);
-                if s.handle_input(&vr, &ctl) {
-                    layouts.screens.insert(s.key.clone(), s.place);
+            let mut arrange = false;
+            for i in 0..screens.len() {
+                screens[i].check_stuck(&ctl);
+                let action = screens[i].handle_input(&vr, &ctl);
+                if action == Action::Dropped {
+                    let others: Vec<Placement> = screens
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, o)| o.place)
+                        .collect();
+                    let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+                    layout::snap(&mut screens[i].place, &others, eye);
+                    let _ = screens[i].apply_placement(&vr);
+                }
+                arrange |= action == Action::Arrange;
+                if action != Action::None {
+                    layouts
+                        .screens
+                        .insert(screens[i].key.clone(), screens[i].place);
                     dirty_since.get_or_insert(Instant::now());
                 }
+            }
+            if arrange {
+                // Keep the screens' current left-to-right order and sizes.
+                let hmd = vr.hmd_pose();
+                let (eye, fwd) = layout::viewer(hmd.as_ref());
+                screens.sort_by(|a, b| {
+                    layout::bearing(eye, fwd, b.place.pos).total_cmp(&layout::bearing(
+                        eye,
+                        fwd,
+                        a.place.pos,
+                    ))
+                });
+                let widths: Vec<f32> = screens.iter().map(|s| s.place.width_m).collect();
+                let curves: Vec<f32> = screens.iter().map(|s| s.place.curvature).collect();
+                for (s, p) in screens.iter_mut().zip(layout::arrange_row(
+                    hmd.as_ref(),
+                    &widths,
+                    dist,
+                    &curves,
+                )) {
+                    s.place = p;
+                    let _ = s.apply_placement(&vr);
+                    layouts.screens.insert(s.key.clone(), p);
+                }
+                dirty_since.get_or_insert(Instant::now());
             }
             if dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
                 layouts.save();
