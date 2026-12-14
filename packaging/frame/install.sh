@@ -65,6 +65,12 @@ chmod 644 "$apps/frame-display.desktop.tmp"; mv "$apps/frame-display.desktop.tmp
 command -v update-desktop-database >/dev/null && update-desktop-database "$apps" || true
 command -v gtk-update-icon-cache >/dev/null && [[ -f "$icons/index.theme" ]] && gtk-update-icon-cache -q "$icons" || true
 
+say "Steam library artwork"
+# drawn by packaging/icon/make_steam_art.py (committed, so no Pillow needed here)
+mkdir -p "$data/steam-art"
+install -m644 "$repo"/packaging/icon/steam/*.png "$data/steam-art/"
+install -m644 "$repo/packaging/frame/steam_shortcut.py" "$data/steam_shortcut.py"
+
 say "Service (started from the dashboard entry; runs outside Steam)"
 mkdir -p "$unit_dir"
 sed "s|@BINARY@|$bin|" "$repo/packaging/frame/$unit" > "$unit_dir/$unit"
