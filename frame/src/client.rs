@@ -1542,7 +1542,7 @@ impl Screen {
         let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
         let p = &mut self.place;
         let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
-        let a = dx.atan2(dz) - x * STICK_TURN;
+        let a = dx.atan2(dz) + x * STICK_TURN;
         let r = dx.hypot(dz);
         p.pos[0] = eye[0] + a.sin() * r;
         p.pos[2] = eye[2] + a.cos() * r;
