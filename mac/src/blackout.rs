@@ -163,7 +163,9 @@ fn remember_off(ids: &[u32]) {
 
 /// Turn displays back on, for good.
 fn turn_on(ids: &[u32]) -> bool {
-    let Some(enable) = enable_fn() else { return false };
+    let Some(enable) = enable_fn() else {
+        return false;
+    };
     configure(PERMANENT, |cfg| {
         for &d in ids {
             unsafe { enable(cfg, d, true) };

@@ -23,6 +23,7 @@ LABELS = [
     "Portrait / landscape",
     "Add a display",
     "Remove (tap twice)",
+    "Hold, then use stick",
 ]
 
 font = ImageFont.truetype(FONT, 30)

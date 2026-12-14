@@ -27,20 +27,21 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_PX: (u32, u32) = (1176, 72);
-const BAR_W_M: f32 = 0.575;
+const BAR_PX: (u32, u32) = (1268, 72);
+const BAR_W_M: f32 = 0.62;
 /// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
 const ZONE_GRIP: (f32, f32) = (188.0, 428.0);
 const ZONE_TURN: (f32, f32) = (440.0, 524.0);
-const ZONE_CURVE: (f32, f32) = (532.0, 616.0);
-const ZONE_ALL: (f32, f32) = (624.0, 708.0);
-const ZONE_BARS: (f32, f32) = (716.0, 800.0);
-const ZONE_STASH: (f32, f32) = (808.0, 892.0);
-const ZONE_ROTATE: (f32, f32) = (900.0, 984.0);
-const ZONE_ADD: (f32, f32) = (992.0, 1076.0);
-const ZONE_REMOVE: (f32, f32) = (1084.0, 1168.0);
+const ZONE_STICK: (f32, f32) = (532.0, 616.0);
+const ZONE_CURVE: (f32, f32) = (624.0, 708.0);
+const ZONE_ALL: (f32, f32) = (716.0, 800.0);
+const ZONE_BARS: (f32, f32) = (808.0, 892.0);
+const ZONE_STASH: (f32, f32) = (900.0, 984.0);
+const ZONE_ROTATE: (f32, f32) = (992.0, 1076.0);
+const ZONE_ADD: (f32, f32) = (1084.0, 1168.0);
+const ZONE_REMOVE: (f32, f32) = (1176.0, 1260.0);
 /// Curve button steps (OpenVR curvature: the fraction of a circle the screen would span).
 const CURVE_STEPS: [f32; 4] = [0.0, 0.08, 0.16, 0.25];
 /// Size readout: shown this long after the last resize.
@@ -54,6 +55,9 @@ const BAR_FADE: Duration = Duration::from_millis(250);
 const BAR_LINGER: Duration = Duration::from_millis(1200);
 /// How visible a faded bar stays: almost nothing (it still catches the laser).
 const BAR_FADED: f32 = 0.03;
+/// Thumbstick on a screen: radians around you, and metres up, per unit of stick per event.
+const STICK_TURN: f32 = 0.008;
+const STICK_LIFT: f32 = 0.006;
 /// Hold the trigger this long, pointing at empty space, to bring the menu to you.
 const SUMMON_HOLD: Duration = Duration::from_millis(600);
 /// Tap × twice within this time to remove a display.
@@ -510,6 +514,10 @@ struct Screen {
     /// Bar fade: current alpha, and whether the bars always stay (shown in the bar image).
     bar_alpha: f32,
     pinned: bool,
+    /// The thumbstick-move button is held: the thumbstick moves this screen.
+    stick_hold: bool,
+    /// Moved with the thumbstick since the main loop last looked (turns a preset off).
+    nudged: bool,
     /// Tooltip: which label the laser's button wants, which one is up, and its overlay
     /// (made on the first hover; one image of every label, switched by texture bounds).
     tip_want: Option<usize>,
@@ -542,6 +550,8 @@ fn tip_for(x: f32, removable: bool, pinned: bool) -> Option<usize> {
         tip::MOVE
     } else if within(ZONE_TURN) {
         tip::TURN
+    } else if within(ZONE_STICK) {
+        tip::STICK
     } else if within(ZONE_CURVE) {
         tip::CURVE
     } else if within(ZONE_ALL) {
@@ -574,6 +584,7 @@ fn tip_zone_mid(k: usize) -> f32 {
         tip::MOVE => ZONE_GRIP,
         tip::TURN => ZONE_TURN,
         tip::CURVE => ZONE_CURVE,
+        tip::STICK => ZONE_STICK,
         tip::MOVE_ALL => ZONE_ALL,
         tip::FADE_BARS | tip::PIN_BARS => ZONE_BARS,
         tip::TUCK => ZONE_STASH,
@@ -603,6 +614,7 @@ fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
         (ZONE_GRIP, LAVENDER, 32.0),
         (ZONE_TURN, [170.0, 232.0, 226.0], 14.0),
         (ZONE_CURVE, [238.0, 204.0, 250.0], 14.0),
+        (ZONE_STICK, [196.0, 226.0, 178.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
         (
             ZONE_BARS,
@@ -677,6 +689,33 @@ fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
     line(kx, cy - 2.0, kx, cy + 13.0, 3.0);
     line(kx - 11.0, cy + 15.0, kx + 11.0, cy + 15.0, 3.0);
     // move all: four-way arrows
+    // thumbstick move: the stick's round top, with a little arrow on each side
+    {
+        let (sx, r) = (mid(ZONE_STICK), 8.0);
+        let ring: Vec<(f32, f32)> = (0..=16)
+            .map(|k| {
+                let a = k as f32 / 16.0 * std::f32::consts::TAU;
+                (sx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        for w in ring.windows(2) {
+            line(w[0].0, w[0].1, w[1].0, w[1].1, 2.5);
+        }
+        let (d, h) = (20.0, 5.0);
+        for (ux, uy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let (tx, ty) = (sx + ux * (d + 3.0), cy + uy * (d + 3.0));
+            let (bx, by) = (
+                sx + ux * d - uy * h - ux * 2.0,
+                cy + uy * d - ux * h - uy * 2.0,
+            );
+            let (cx2, cy2) = (
+                sx + ux * d + uy * h - ux * 2.0,
+                cy + uy * d + ux * h - uy * 2.0,
+            );
+            line(bx, by, tx, ty, 2.5);
+            line(cx2, cy2, tx, ty, 2.5);
+        }
+    }
     let (gx, gy, arm) = (mid(ZONE_ALL), cy, 19.0);
     line(gx - arm, gy, gx + arm, gy, 2.5);
     line(gx, gy - arm, gx, gy + arm, 2.5);
@@ -1039,6 +1078,8 @@ impl Screen {
             bar_shown: true,
             bar_alpha: 1.0,
             pinned: false,
+            stick_hold: false,
+            nudged: false,
             tip_want: None,
             tip_shown: None,
             tip: None,
@@ -1370,6 +1411,10 @@ impl Screen {
                     button,
                     down,
                 });
+            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth && self.stick_hold {
+                let s = unsafe { ev.data.scroll };
+                self.stick_move(vr, s.xdelta, s.ydelta);
+                action = action.max(Action::Changed);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 let s = unsafe { ev.data.scroll };
                 // Thumbstick deflection per frame → pixels.
@@ -1428,6 +1473,9 @@ impl Screen {
                 } else if within(ZONE_STASH) {
                     self.stash_device = Some(ev.trackedDeviceIndex);
                     action = action.max(Action::StashPress);
+                } else if within(ZONE_STICK) {
+                    // held: the thumbstick moves the screen until the trigger is let go
+                    self.stick_hold = true;
                 } else if within(ZONE_BARS) {
                     action = action.max(Action::BarsToggle);
                 } else if removable && within(ZONE_ROTATE) {
@@ -1465,6 +1513,10 @@ impl Screen {
                     }
                 }
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                && std::mem::take(&mut self.stick_hold)
+            {
+                action = action.max(Action::Changed);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                 && self.drag.take().is_some()
             {
                 action = action.max(Action::Dropped);
@@ -1477,6 +1529,10 @@ impl Screen {
                 && self.stash_device.take().is_some()
             {
                 action = action.max(Action::StashRelease);
+            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth && self.stick_hold {
+                let s = unsafe { ev.data.scroll };
+                self.stick_move(vr, s.xdelta, s.ydelta);
+                action = action.max(Action::Changed);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
@@ -1521,6 +1577,24 @@ impl Screen {
     /// only happen on a tap, at most a few times a second.
     fn upload_bar(&mut self, vr: &Vr) {
         self.upload_bar_if(vr, false);
+    }
+
+    /// Thumbstick while the move button is held: left/right slides the screen around you (same
+    /// distance, still facing you), up/down raises or lowers it.
+    fn stick_move(&mut self, vr: &Vr, x: f32, y: f32) {
+        let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+        let p = &mut self.place;
+        let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
+        let a = dx.atan2(dz) - x * STICK_TURN;
+        let r = dx.hypot(dz);
+        p.pos[0] = eye[0] + a.sin() * r;
+        p.pos[2] = eye[2] + a.cos() * r;
+        p.pos[1] += y * STICK_LIFT;
+        let pitch = p.pitch;
+        p.face(eye);
+        p.pitch = pitch;
+        let _ = self.apply_placement(vr);
+        self.nudged = true;
     }
 
     /// Light/dark changed: draw this screen's controls again (a handful of uploads, once).
@@ -2489,10 +2563,13 @@ fn show(
             // preset mode: moving a screen yourself means arranging by hand again; screens
             // coming or going re-arrange the rest
             if layouts.preset.is_some()
-                && (group.is_some() || screens.iter().any(|s| s.drag.is_some()))
+                && (group.is_some() || screens.iter().any(|s| s.drag.is_some() || s.nudged))
             {
                 info!("screen moved by hand: preset off");
                 layouts.preset = None;
+            }
+            for s in screens.iter_mut() {
+                s.nudged = false;
             }
             if layouts.preset.is_some() && screens.len() != preset_count && !screens.is_empty() {
                 arrange = true;

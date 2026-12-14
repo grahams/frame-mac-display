@@ -98,6 +98,7 @@ scrolls). Under each screen is its control bar, faded almost to nothing until yo
 | **− / +** | Standard sizes (24″, 27″, 32″, 43″, 55″…), so screens are easy to match. The thumbstick on the bar resizes one inch at a time; the size shows while you resize. |
 | **Grip** (long lavender bar) | Hold and move the screen. It turns with your controller. |
 | **Turn** (aqua) | Hold to turn the screen in place. |
+| **Stick move** (sage) | Hold the trigger on it, then push the thumbstick: left/right slides the screen around you, up/down raises or lowers it. |
 | **Curve** (orchid) | Flat → slight → medium → strong. Thumbstick left/right on the bar fine-tunes. |
 | **Move all** (sky) | Hold to move every screen together. Tap twice to lay them out in a neat row. |
 | **Bars** (eye) | Control bars stay faded until you point at one (eye struck through), or always stay solid (open eye). |
