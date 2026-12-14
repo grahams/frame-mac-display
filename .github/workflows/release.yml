@@ -24,7 +24,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - id: v
@@ -52,7 +52,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y libclang-dev linux-libc-dev
       - run: sudo cp frame/v4l2-headers/*.h /usr/include/linux/
       - uses: dtolnay/rust-toolchain@stable
@@ -69,7 +69,7 @@ jobs:
           cp README.md LICENSE $d/
           tar czf $d.tar.gz $d
           packaging/frame/make-installer.sh $d.tar.gz Frame-Display-v$VERSION-steam-frame-installer.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: frame
           path: |
@@ -84,7 +84,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -99,7 +99,7 @@ jobs:
           ln -s /Applications dmg/Applications
           hdiutil create -volname "Frame Display" -srcfolder dmg -ov -format UDZO \
             "Frame-Display-v$VERSION-mac.dmg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: mac
           path: Frame-Display-*-mac.dmg
@@ -111,8 +111,8 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           merge-multiple: true
           path: dist
