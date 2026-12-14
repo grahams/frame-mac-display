@@ -57,7 +57,7 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 - **Open at Login, Show Log.**
 
 **In VR,** point the laser at a screen to use it as a mouse (trigger clicks, the thumbstick
-scrolls). A control bar fades in under the screen you point at. Its buttons, from left to right:
+scrolls). Under each screen is its control bar, faded until you point at it. Its buttons, from left to right:
 
 | Button | What it does |
 | --- | --- |
@@ -66,7 +66,7 @@ scrolls). A control bar fades in under the screen you point at. Its buttons, fro
 | **Turn** (aqua) | Hold to turn the screen in place. |
 | **Curve** (orchid) | Flat → slight → medium → strong. Thumbstick left/right on the bar fine-tunes. |
 | **Move all** (sky) | Hold to move every screen together. Tap twice to lay them out in a neat row. |
-| **Bars** (eye) | Control bars fade away until you point at their screen (eye struck through), or always stay (open eye). |
+| **Bars** (eye) | Control bars stay faded until you point at one (eye struck through), or always stay solid (open eye). |
 | **Tuck away** (lavender) | Every screen hides behind a small icon that follows your controller; drop it anywhere. Click the icon to bring them back. If you've moved (desk → couch), they come back arranged around where you are now. |
 | **Rotate** (peach) | Portrait / landscape (virtual displays). |
 | **Add** (mint) | Adds a virtual display next to this one. |

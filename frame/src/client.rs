@@ -48,8 +48,10 @@ const SIZE_CELL_W_M: f32 = 0.05;
 const STASH_W_M: f32 = 0.09;
 /// How long a control bar takes to fade in or out.
 const BAR_FADE: Duration = Duration::from_millis(250);
-/// The bar shows while you point at its screen, and hides this long after.
-const BAR_LINGER: Duration = Duration::from_millis(2500);
+/// The bar turns solid while you point at it, and fades back this long after.
+const BAR_LINGER: Duration = Duration::from_millis(1200);
+/// How visible a faded bar stays (enough to find it with the laser).
+const BAR_FADED: f32 = 0.15;
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
@@ -295,7 +297,7 @@ struct Screen {
     /// Number badge, shown while arranging.
     badge: OverlayHandle,
     badge_shown: bool,
-    /// When the laser was last on this screen or its bar (the bar hides a while after).
+    /// When the laser was last on this screen's bar (it fades a while after).
     last_hover: Instant,
     bar_shown: bool,
     /// Bar fade: current alpha, and whether the bars always stay (shown in the bar image).
@@ -780,39 +782,36 @@ impl Screen {
         vr.set_transform(self.bar, &self.place.bar_transform(self.height_m(), bar_h))
     }
 
-    /// Show the bar while it is in use or recently pointed at (or always, when pinned); fade
-    /// it out otherwise.
+    /// Bars are solid while pointed at or in use (or always, when pinned) and faded
+    /// otherwise; hidden only while the screens are tucked away.
     fn update_bar(&mut self, vr: &Vr, busy: bool, hidden: bool, dt: f32) {
         // while tucked away, only a bar whose tuck-away button is still held stays (so its
         // button-up arrives)
-        let on = if hidden {
-            self.stash_device.is_some()
-        } else {
-            self.pinned
-                || busy
-                || self.drag.is_some()
-                || self.group_device.is_some()
-                || self.remove_armed.is_some()
-                || self.last_hover.elapsed() < BAR_LINGER
-        };
-        let target = if on { 1.0 } else { 0.0 };
-        if self.bar_alpha == target && self.bar_shown == on {
-            return;
+        let shown = !hidden || self.stash_device.is_some();
+        let solid = self.pinned
+            || busy
+            || self.drag.is_some()
+            || self.group_device.is_some()
+            || self.remove_armed.is_some()
+            || self.stash_device.is_some()
+            || self.last_hover.elapsed() < BAR_LINGER;
+        let target = if solid { 1.0 } else { BAR_FADED };
+        if shown != self.bar_shown {
+            if shown {
+                let _ = vr.show(self.bar);
+            } else {
+                vr.hide(self.bar);
+            }
+            self.bar_shown = shown;
         }
-        if on && !self.bar_shown {
-            let _ = vr.show(self.bar);
-            self.bar_shown = true;
-        }
-        let step = dt / BAR_FADE.as_secs_f32();
-        self.bar_alpha = if on {
-            (self.bar_alpha + step).min(1.0)
-        } else {
-            (self.bar_alpha - step).max(0.0)
-        };
-        vr.set_alpha(self.bar, self.bar_alpha);
-        if !on && self.bar_alpha == 0.0 {
-            vr.hide(self.bar);
-            self.bar_shown = false;
+        if self.bar_alpha != target {
+            let step = dt / BAR_FADE.as_secs_f32() * (1.0 - BAR_FADED);
+            self.bar_alpha = if self.bar_alpha < target {
+                (self.bar_alpha + step).min(target)
+            } else {
+                (self.bar_alpha - step).max(target)
+            };
+            vr.set_alpha(self.bar, self.bar_alpha);
         }
     }
 
@@ -1002,7 +1001,6 @@ impl Screen {
         let (w, h) = (self.info.width as f32, self.info.height as f32);
         let id = self.info.id;
         while let Some(ev) = vr.poll_overlay_event(self.overlay) {
-            self.last_hover = Instant::now();
             let t = ev.eventType;
             if t == sys::EVREventType_EVREventType_VREvent_MouseMove {
                 let m = unsafe { ev.data.mouse };
