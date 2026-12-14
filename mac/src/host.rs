@@ -249,7 +249,21 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     let (mut tx, mut rx) = conn.accept_bi().await.context("control stream")?;
     let hello: ClientMsg = net::recv_msg(&mut rx).await?;
     let device = match &hello {
-        ClientMsg::Hello { device_name, .. } => device_name.clone(),
+        ClientMsg::Hello {
+            version,
+            device_name,
+            ..
+        } => {
+            if *version != proto::PROTOCOL_VERSION {
+                let why = format!(
+                    "the headset app speaks protocol {version}, this Mac app {}: update both to the same release",
+                    proto::PROTOCOL_VERSION
+                );
+                let _ = net::send_msg(&mut tx, &HostMsg::Error(why.clone())).await;
+                bail!("{why}");
+            }
+            device_name.clone()
+        }
         _ => bail!("expected Hello, got {hello:?}"),
     };
     info!("client: {hello:?}");

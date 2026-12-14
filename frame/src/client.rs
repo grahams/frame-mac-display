@@ -217,7 +217,10 @@ async fn session(
     loop {
         tokio::select! {
             msg = net::recv_msg::<HostMsg>(&mut rx) => match msg {
-                Ok(HostMsg::Welcome { host_name, .. }) => {
+                Ok(HostMsg::Welcome { host_name, version }) => {
+                    if version != proto::PROTOCOL_VERSION {
+                        bail!("{host_name} runs protocol {version}, this headset app {}: update both to the same release", proto::PROTOCOL_VERSION);
+                    }
                     info!("connected to {host_name}");
                     if events.send(NetEvent::Connected(host_name)).is_err() { return Ok(Stop::Quit) }
                 }
@@ -330,7 +333,7 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_TURN, [170.0, 232.0, 226.0], 14.0),
         (ZONE_CURVE, [238.0, 204.0, 250.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
-        (ZONE_GHOST, [236.0, 236.0, 246.0], 14.0),
+        (ZONE_GHOST, crate::art::LAVENDER, 14.0),
         (ZONE_ADD, MINT, 14.0),
     ];
     if removable {
@@ -418,26 +421,31 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
             2.5,
         );
     }
-    // ghost (see-through): a circle, half filled
-    let (hx, hr) = (mid(ZONE_GHOST), 14.0);
-    for k in 0..20 {
+    // hide (tap: see-through; hold or drag: tuck every screen away): an eye, struck through
+    let (hx, ew, eh) = (mid(ZONE_GHOST), 22.0, 12.0);
+    let lid = |x: f32| eh * (1.0 - (x / ew).powi(2)).max(0.0);
+    for k in 0..14 {
+        let (x0, x1) = (
+            -ew + k as f32 * ew * 2.0 / 14.0,
+            -ew + (k + 1) as f32 * ew * 2.0 / 14.0,
+        );
+        line(hx + x0, cy - lid(x0), hx + x1, cy - lid(x1), 2.5);
+        line(hx + x0, cy + lid(x0), hx + x1, cy + lid(x1), 2.5);
+    }
+    for k in 0..12 {
         let (a0, a1) = (
-            k as f32 / 20.0 * std::f32::consts::TAU,
-            (k + 1) as f32 / 20.0 * std::f32::consts::TAU,
+            k as f32 / 12.0 * std::f32::consts::TAU,
+            (k + 1) as f32 / 12.0 * std::f32::consts::TAU,
         );
         line(
-            hx + hr * a0.cos(),
-            cy + hr * a0.sin(),
-            hx + hr * a1.cos(),
-            cy + hr * a1.sin(),
-            2.5,
+            hx + 5.0 * a0.cos(),
+            cy + 5.0 * a0.sin(),
+            hx + 5.0 * a1.cos(),
+            cy + 5.0 * a1.sin(),
+            2.6,
         );
     }
-    for k in 0..7 {
-        let x = hx - hr + 2.0 + k as f32 * 2.0;
-        let half = (hr * hr - (x - hx).powi(2)).max(0.0).sqrt();
-        line(x, cy - half, x, cy + half, 1.6);
-    }
+    line(hx - 17.0, cy + 17.0, hx + 17.0, cy - 17.0, 3.5);
     // add: a screen outline with a plus beside it
     let (ax, s) = (mid(ZONE_ADD) - 7.0, 3.0);
     for (x0, y0, x1, y1) in [

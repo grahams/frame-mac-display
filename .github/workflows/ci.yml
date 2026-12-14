@@ -33,5 +33,5 @@ jobs:
           components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - run: cargo clippy -p frame-display-mac -p proto -- -D warnings
-      - run: cargo test -p proto
+      - run: cargo test -p proto -p frame-display-mac
       - run: cargo build --release -p frame-display-mac --target aarch64-apple-darwin

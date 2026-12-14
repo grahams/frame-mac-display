@@ -1,0 +1,75 @@
+name: Release
+# Push a tag like v0.1.0: builds the Mac app (.dmg) and the Steam Frame package, and publishes
+# them as a GitHub release. The tag must match the version in Cargo.toml.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  frame:
+    name: Steam Frame package (linux arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev linux-libc-dev
+      - run: sudo cp frame/v4l2-headers/*.h /usr/include/linux/
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Version matches tag
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml has $v, tag is $GITHUB_REF_NAME"; exit 1; }
+      - run: cargo test --release -p proto -p frame-display
+      - run: cargo build --release -p frame-display
+      - name: Package
+        run: |
+          d=frame-display-$GITHUB_REF_NAME-steam-frame
+          mkdir -p $d/packaging
+          cp target/release/frame-display $d/
+          cp -r packaging/frame packaging/icon $d/packaging/
+          cp README.md LICENSE $d/
+          tar czf $d.tar.gz $d
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame
+          path: frame-display-*-steam-frame.tar.gz
+
+  mac:
+    name: Mac app (universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --release -p proto -p frame-display-mac
+      - run: UNIVERSAL=1 packaging/mac/bundle.sh
+      - name: Disk image
+        run: |
+          mkdir dmg
+          cp -R "target/Frame Display.app" dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "Frame Display" -srcfolder dmg -ov -format UDZO \
+            "Frame-Display-$GITHUB_REF_NAME-mac.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: Frame-Display-*-mac.dmg
+
+  release:
+    needs: [frame, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Frame Display $GITHUB_REF_NAME" \
+            --notes-file packaging/RELEASE_NOTES.md
