@@ -23,6 +23,10 @@ pub struct Placement {
     /// roll: their top edge stays level.
     #[serde(default)]
     pub pitch: f32,
+    /// The display's width / height when this was saved (0 = unknown). When a display comes
+    /// back turned (portrait ↔ landscape), the screen is resized to match.
+    #[serde(default)]
+    pub aspect: f32,
 }
 
 pub type Mat3 = [[f32; 3]; 3];
@@ -58,6 +62,7 @@ impl Placement {
             width_m,
             curvature: 0.0,
             pitch: 0.0,
+            aspect: 0.0,
         }
     }
 
@@ -94,6 +99,11 @@ impl Placement {
         self.pose([0.0; 3])
     }
 
+    /// The number badge shown while arranging: in the middle of the screen, just in front.
+    pub fn badge_transform(&self) -> HmdMatrix34_t {
+        self.pose([0.0, 0.0, 0.03])
+    }
+
     /// The same screen's bar: centred just under the bottom edge, slightly in front.
     pub fn bar_transform(&self, screen_height_m: f32, bar_height_m: f32) -> HmdMatrix34_t {
         self.pose([
@@ -101,6 +111,15 @@ impl Placement {
             -(screen_height_m / 2.0 + 0.02 + bar_height_m / 2.0),
             0.01,
         ])
+    }
+
+    /// Fit a display whose shape is `aspect` (width / height). If it was saved the other way
+    /// round (the display was turned), the long edge swaps: same physical screen, on its side.
+    pub fn fit_aspect(&mut self, aspect: f32) {
+        if self.aspect > 0.0 && (self.aspect > 1.0) != (aspect > 1.0) {
+            self.width_m = (self.width_m / self.aspect).clamp(0.3, 4.0); // = the old height
+        }
+        self.aspect = aspect;
     }
 
     /// Turn to face a point (the headset), upright.
@@ -192,6 +211,7 @@ pub fn arrange_row(
                 width_m: w,
                 curvature: curvature.get(i).copied().unwrap_or(0.0),
                 pitch: 0.0,
+                aspect: 0.0,
             };
             p.face(eye);
             p
@@ -268,6 +288,7 @@ pub fn default_placements(
             width_m: w,
             curvature: 0.0,
             pitch: 0.0,
+            aspect: 0.0,
         };
         p.face(eye);
         out.push(p);
@@ -377,6 +398,7 @@ mod tests {
             width_m: 1.0,
             curvature: 0.0,
             pitch: 0.0,
+            aspect: 0.0,
         };
         let mut p = Placement {
             pos: [1.0, 1.34, -0.5],
@@ -384,6 +406,7 @@ mod tests {
             width_m: 1.0,
             curvature: 0.0,
             pitch: 0.0,
+            aspect: 0.0,
         };
         snap(&mut p, &[other], eye);
         assert!((p.pos[1] - 1.3).abs() < 1e-6);
@@ -395,6 +418,7 @@ mod tests {
             width_m: 1.0,
             curvature: 0.0,
             pitch: 0.0,
+            aspect: 0.0,
         };
         snap(&mut far, &[other], eye);
         assert_eq!(far.pos[1], 2.0);
@@ -467,6 +491,19 @@ mod tests {
     }
 
     #[test]
+    fn turning_a_display_keeps_its_size() {
+        let mut p = Placement::new([0.0; 3], 0.96);
+        p.fit_aspect(16.0 / 9.0);
+        assert_eq!(p.width_m, 0.96);
+        p.fit_aspect(16.0 / 9.0); // same shape again: unchanged
+        assert_eq!(p.width_m, 0.96);
+        p.fit_aspect(9.0 / 16.0); // now portrait: width = old height
+        assert!((p.width_m - 0.54).abs() < 1e-4);
+        p.fit_aspect(16.0 / 9.0); // and back
+        assert!((p.width_m - 0.96).abs() < 1e-4);
+    }
+
+    #[test]
     fn layout_roundtrip() {
         let mut l = Layouts::default();
         l.screens.insert(
@@ -477,6 +514,7 @@ mod tests {
                 width_m: 1.2,
                 curvature: 0.1,
                 pitch: 0.0,
+                aspect: 0.0,
             },
         );
         let b = serde_json::to_vec(&l).unwrap();

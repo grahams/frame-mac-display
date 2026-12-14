@@ -273,6 +273,9 @@ struct Screen {
     last_bar_upload: Instant,
     /// The controller holding this screen's move-all button.
     group_device: Option<u32>,
+    /// Number badge, shown while arranging.
+    badge: OverlayHandle,
+    badge_shown: bool,
 }
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
@@ -332,8 +335,20 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     line(gx, gy - arm, gx, gy + arm, 2.5);
     for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let (tx, ty) = (gx + dx * arm, gy + dy * arm);
-        line(tx, ty, tx - dx * 7.0 - dy * 6.0, ty - dy * 7.0 - dx * 6.0, 2.5);
-        line(tx, ty, tx - dx * 7.0 + dy * 6.0, ty - dy * 7.0 + dx * 6.0, 2.5);
+        line(
+            tx,
+            ty,
+            tx - dx * 7.0 - dy * 6.0,
+            ty - dy * 7.0 - dx * 6.0,
+            2.5,
+        );
+        line(
+            tx,
+            ty,
+            tx - dx * 7.0 + dy * 6.0,
+            ty - dy * 7.0 + dx * 6.0,
+            2.5,
+        );
     }
     // add: a screen outline with a plus beside it
     let (ax, s) = (mid(ZONE_ADD) - 7.0, 3.0);
@@ -417,6 +432,121 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     img
 }
 
+const BADGE_PX: u32 = 200;
+const BADGE_W_M: f32 = 0.16;
+
+/// The badge shown on each screen while you arrange them: a big number for a virtual display
+/// ("Frame Display 2" → 2), a monitor for the Mac's own display. Same style as the bar.
+fn badge_image(number: Option<u32>) -> Vec<u8> {
+    const INK: [f32; 3] = [17.0, 17.0, 17.0];
+    const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
+    const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
+    let n = BADGE_PX as f32;
+    let (shadow, border, r) = (12.0, 9.0, 30.0);
+    let (x0, y0, x1, y1) = (4.0, 4.0, n - shadow - 4.0, n - shadow - 4.0);
+    let rrect = |px: f32, py: f32| {
+        let (cx, cy, hx, hy) = (
+            (x0 + x1) / 2.0,
+            (y0 + y1) / 2.0,
+            (x1 - x0) / 2.0,
+            (y1 - y0) / 2.0,
+        );
+        let (qx, qy) = ((px - cx).abs() - (hx - r), (py - cy).abs() - (hy - r));
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    };
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let mut segs: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
+    match number {
+        Some(d) => {
+            // a chunky seven-segment digit (two digits from 10 up)
+            let digits: Vec<u32> = d
+                .to_string()
+                .chars()
+                .filter_map(|c| c.to_digit(10))
+                .collect();
+            let (w, h, t) = (if digits.len() > 1 { 34.0 } else { 46.0 }, 96.0, 9.0);
+            let pitch = w + 30.0;
+            for (k, &dg) in digits.iter().enumerate() {
+                let ox = cx + (k as f32 - (digits.len() as f32 - 1.0) / 2.0) * pitch;
+                let (l, rr, top, mid, bot) =
+                    (ox - w / 2.0, ox + w / 2.0, cy - h / 2.0, cy, cy + h / 2.0);
+                let segs_on = [
+                    "abcdef", "bc", "abged", "abgcd", "fgbc", "afgcd", "afgedc", "abc", "abcdefg",
+                    "abcdfg",
+                ][dg as usize];
+                for c in segs_on.chars() {
+                    let (a, b, e, f) = match c {
+                        'a' => (l, top, rr, top),
+                        'b' => (rr, top, rr, mid),
+                        'c' => (rr, mid, rr, bot),
+                        'd' => (l, bot, rr, bot),
+                        'e' => (l, mid, l, bot),
+                        'f' => (l, top, l, mid),
+                        _ => (l, mid, rr, mid),
+                    };
+                    segs.push((a, b, e, f, t));
+                }
+            }
+        }
+        None => {
+            // the Mac's own display: a monitor on a stand
+            let (hw, hh, t) = (44.0, 30.0, 7.0);
+            let (l, rr, top, bot) = (cx - hw, cx + hw, cy - hh - 10.0, cy + hh - 10.0);
+            for (a, b, e, f) in [
+                (l, top, rr, top),
+                (rr, top, rr, bot),
+                (rr, bot, l, bot),
+                (l, bot, l, top),
+            ] {
+                segs.push((a, b, e, f, t));
+            }
+            segs.push((cx, bot, cx, bot + 22.0, t));
+            segs.push((cx - 24.0, bot + 24.0, cx + 24.0, bot + 24.0, t));
+        }
+    }
+    let seg_d = |px: f32, py: f32, (x0, y0, x1, y1, r): (f32, f32, f32, f32, f32)| {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let t = (((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+        (px - x0 - dx * t).hypot(py - y0 - dy * t) - r
+    };
+    let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
+    let fill = if number.is_some() { WHITE } else { LAVENDER };
+    let mut img = vec![0u8; (BADGE_PX * BADGE_PX * 4) as usize];
+    for y in 0..BADGE_PX {
+        for x in 0..BADGE_PX {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
+            let mut over = |col: [f32; 3], k: f32| {
+                let na = k + a * (1.0 - k);
+                if na > 0.0 {
+                    for i in 0..3 {
+                        c[i] = (col[i] * k + c[i] * a * (1.0 - k)) / na;
+                    }
+                }
+                a = na;
+            };
+            over(INK, cov(rrect(px - shadow, py - shadow)));
+            let d = rrect(px, py);
+            over(INK, cov(d));
+            over(fill, cov(d + border));
+            for &g in &segs {
+                over(INK, cov(seg_d(px, py, g)));
+            }
+            let o = ((y * BADGE_PX + x) * 4) as usize;
+            img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
+        }
+    }
+    img
+}
+
+/// "Frame Display 3" → 3; the Mac's own display has no number.
+fn display_number(info: &DisplayInfo) -> Option<u32> {
+    if info.kind != proto::DisplayKind::Virtual {
+        return None;
+    }
+    info.name.rsplit(' ').next().and_then(|n| n.parse().ok())
+}
+
 /// What the laser did to a screen this frame.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 enum Action {
@@ -438,12 +568,30 @@ enum Action {
 }
 
 impl Screen {
-    fn new(vr: &Vr, gpu: &Gpu, info: DisplayInfo, key: String, place: Placement) -> Result<Self> {
+    fn new(
+        vr: &Vr,
+        gpu: &Gpu,
+        info: DisplayInfo,
+        key: String,
+        mut place: Placement,
+    ) -> Result<Self> {
+        place.fit_aspect(info.width as f32 / info.height as f32);
         let decoder = Decoder::new(Codec::from_proto(info.codec), info.width, info.height)?;
         let conv = Converter::new(gpu, info.width, info.height)?;
         let overlay =
             vr.create_overlay(&format!("frame-mac-display.screen.{}", info.id), &info.name)?;
         vr.enable_mouse(overlay, info.width as f32, info.height as f32)?;
+        let badge = vr.create_overlay(
+            &format!("frame-mac-display.badge.{}", info.id),
+            &format!("{} number", info.name),
+        )?;
+        vr.set_width(badge, BADGE_W_M)?;
+        vr.set_raw_once(
+            badge,
+            &mut badge_image(display_number(&info)),
+            BADGE_PX,
+            BADGE_PX,
+        )?;
         let bar = vr.create_overlay(
             &format!("frame-mac-display.bar.{}", info.id),
             &format!("{} handle", info.name),
@@ -474,6 +622,8 @@ impl Screen {
             remove_armed: None,
             last_bar_upload: Instant::now(),
             group_device: None,
+            badge,
+            badge_shown: false,
         };
         s.apply_placement(vr)?;
         vr.show(overlay)?;
@@ -490,7 +640,20 @@ impl Screen {
         vr.set_curvature(self.overlay, self.place.curvature)?;
         vr.set_transform(self.overlay, &self.place.transform())?;
         let bar_h = BAR_W_M * BAR_PX.1 as f32 / BAR_PX.0 as f32;
+        vr.set_transform(self.badge, &self.place.badge_transform())?;
         vr.set_transform(self.bar, &self.place.bar_transform(self.height_m(), bar_h))
+    }
+
+    /// Show or hide the number badge (only calls SteamVR when it changes).
+    fn show_badge(&mut self, vr: &Vr, on: bool) {
+        if on != self.badge_shown {
+            if on {
+                let _ = vr.show(self.badge);
+            } else {
+                vr.hide(self.badge);
+            }
+            self.badge_shown = on;
+        }
     }
 
     fn request_key(&mut self, ctl: &tokio::sync::mpsc::UnboundedSender<ClientMsg>) {
@@ -721,6 +884,7 @@ impl Screen {
     fn destroy(self, vr: &Vr, gpu: &Gpu) {
         vr.destroy_overlay(self.overlay);
         vr.destroy_overlay(self.bar);
+        vr.destroy_overlay(self.badge);
         self.conv.destroy(gpu);
     }
 }
@@ -770,6 +934,8 @@ fn show(
     // Moving every screen together (the move-all button).
     let mut group: Option<GroupDrag> = None;
     let mut last_tap: Option<Instant> = None;
+    // Turning a display restarts the session; ignore repeat taps meanwhile.
+    let mut rotate_sent: Option<Instant> = None;
     let start = Instant::now();
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
@@ -902,7 +1068,10 @@ fn show(
                     add_anchor = Some(screens[i].place);
                     let _ = ctl.send(ClientMsg::AddDisplay);
                 }
-                if action == Action::Rotate {
+                if action == Action::Rotate
+                    && rotate_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(4))
+                {
+                    rotate_sent = Some(Instant::now());
                     let s = &screens[i];
                     let portrait = s.info.width >= s.info.height; // landscape now → portrait
                     info!(
@@ -910,11 +1079,6 @@ fn show(
                         s.info.name,
                         if portrait { "portrait" } else { "landscape" }
                     );
-                    // Same physical screen turned on its side: new width = current height.
-                    let mut p = s.place;
-                    p.width_m = s.height_m();
-                    layouts.screens.insert(s.key.clone(), p);
-                    layouts.save();
                     let _ = ctl.send(ClientMsg::SetPortrait {
                         display: s.info.id,
                         portrait,
@@ -932,6 +1096,11 @@ fn show(
                         .insert(screens[i].key.clone(), screens[i].place);
                     dirty_since.get_or_insert(Instant::now());
                 }
+            }
+            // Numbers on every screen while one is being moved, to arrange them by.
+            let arranging = group.is_some() || screens.iter().any(|s| s.drag.is_some());
+            for s in screens.iter_mut() {
+                s.show_badge(&vr, arranging);
             }
             if let Some(g) = &mut group
                 && let Some(c) = vr.device_pose(g.device)
@@ -1023,6 +1192,36 @@ fn save_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn badge_images_draw() {
+        for n in [None, Some(1), Some(7), Some(12)] {
+            let img = super::badge_image(n);
+            let c = ((super::BADGE_PX / 2 * super::BADGE_PX + 30) * 4) as usize;
+            assert_eq!(img[c + 3], 255);
+        }
+        if let Ok(p) = std::env::var("BADGE_PPM") {
+            let (w, n) = (super::BADGE_PX, 4u32);
+            let mut out = format!("P6\n{} {w}\n255\n", w * n).into_bytes();
+            let imgs: Vec<Vec<u8>> = [None, Some(1), Some(2), Some(3)]
+                .into_iter()
+                .map(super::badge_image)
+                .collect();
+            for y in 0..w {
+                for img in &imgs {
+                    for x in 0..w {
+                        let o = ((y * w + x) * 4) as usize;
+                        let a = img[o + 3] as u32;
+                        out.extend(
+                            [0, 1, 2]
+                                .map(|k| ((img[o + k] as u32 * a + 120 * (255 - a)) / 255) as u8),
+                        );
+                    }
+                }
+            }
+            std::fs::write(p, out).unwrap();
+        }
+    }
+
     #[test]
     fn bar_image_is_opaque_in_the_middle() {
         let img = super::bar_image(true, std::env::var_os("BAR_ARMED").is_some());

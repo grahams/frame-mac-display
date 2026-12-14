@@ -227,7 +227,9 @@ impl App {
         f(&mut s);
         s.save();
         drop(s);
-        self.reconfigure.notify_waiters();
+        // notify_one keeps a permit when the session is not waiting right now (e.g. it is
+        // handling the very message that changed the settings), so the change is never lost.
+        self.reconfigure.notify_one();
     }
 
     pub fn settings(&self) -> Settings {

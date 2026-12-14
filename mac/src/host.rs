@@ -243,6 +243,8 @@ fn create_virtual_displays(s: &Settings) -> Result<MainThreadDisplays> {
 }
 
 async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
+    // A change made between sessions is already in `s`: drop its leftover restart request.
+    let _ = tokio::time::timeout(Duration::ZERO, app.reconfigure.notified()).await;
     let s = app.settings();
     let (mut tx, mut rx) = conn.accept_bi().await.context("control stream")?;
     let hello: ClientMsg = net::recv_msg(&mut rx).await?;
