@@ -39,7 +39,7 @@ fn main() -> Result<()> {
             for _ in 0..40 {
                 println!(
                     "hands {:?}  scene pid {}  dashboard {}",
-                    vr.poll_actions(&actions),
+                    vr.poll_actions(&actions, true, true),
                     vr.scene_focus_pid(),
                     vr.dashboard_visible()
                 );

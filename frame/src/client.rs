@@ -2407,10 +2407,27 @@ fn show(
                 lively = Instant::now();
             }
             let free = !vr.dashboard_visible() && vr.scene_focus_pid() == 0;
+            // the thumbstick is ours only with no game and the dashboard closed; the trigger
+            // also not while the laser is on our screens or menu (it clicks there)
             let hands = actions
                 .as_ref()
-                .map(|a| vr.poll_actions(a))
+                .map(|a| {
+                    vr.poll_actions(
+                        a,
+                        free && !screens.is_empty(),
+                        free && layouts.summon && !on_ours && !busy,
+                    )
+                })
                 .unwrap_or_default();
+            for (k, h) in hands.iter().enumerate() {
+                let side = if k == 1 { "right" } else { "left" };
+                if h.bring && !stick_was[k] {
+                    info!("controller: {side} thumbstick pressed");
+                }
+                if h.menu && summon[k].is_none() {
+                    info!("controller: {side} trigger held");
+                }
+            }
             for (k, slot) in summon.iter_mut().enumerate() {
                 let buttons = vr
                     .hand_device(k == 1)

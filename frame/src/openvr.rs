@@ -49,7 +49,9 @@ pub struct Vr {
 /// This app's input actions (SteamVR Input): its own bindings, which SteamVR delivers to an
 /// overlay app like this one (the older controller-state calls don't).
 pub struct Actions {
-    set: VRActionSetHandle_t,
+    /// Action sets: the thumbstick's and the trigger's, switched on separately.
+    bring_set: VRActionSetHandle_t,
+    menu_set: VRActionSetHandle_t,
     bring: VRActionHandle_t,
     menu: VRActionHandle_t,
     hands: [VRInputValueHandle_t; 2],
@@ -287,9 +289,10 @@ impl Vr {
             .GetInputSourceHandle
             .context("GetInputSourceHandle")?;
         Ok(Actions {
-            set: handle("/actions/main", set_f)?,
-            bring: handle("/actions/main/in/bring", act_f)?,
-            menu: handle("/actions/main/in/menu", act_f)?,
+            bring_set: handle("/actions/bring", set_f)?,
+            menu_set: handle("/actions/menu", set_f)?,
+            bring: handle("/actions/bring/in/bring", act_f)?,
+            menu: handle("/actions/menu/in/menu", act_f)?,
             hands: [
                 handle("/user/hand/left", src_f)?,
                 handle("/user/hand/right", src_f)?,
@@ -297,21 +300,29 @@ impl Vr {
         })
     }
 
-    /// Read this app's actions for each hand (left, right).
-    pub fn poll_actions(&self, a: &Actions) -> [HandInput; 2] {
-        let mut set = VRActiveActionSet_t {
-            ulActionSet: a.set,
+    /// Read this app's actions for each hand (left, right). An overlay app only gets input
+    /// for action sets it marks global, which then take those buttons from everything else:
+    /// so each set is switched on only while it's wanted (`bring`: the thumbstick; `menu`:
+    /// the trigger), and with neither on the buttons are left alone.
+    pub fn poll_actions(&self, a: &Actions, bring: bool, menu: bool) -> [HandInput; 2] {
+        let global = |set| VRActiveActionSet_t {
+            ulActionSet: set,
             ulRestrictedToDevice: 0,
             ulSecondaryActionSet: 0,
             unPadding: 0,
-            nPriority: 0,
+            nPriority: k_nActionSetOverlayGlobalPriorityMin,
         };
+        let mut sets: Vec<VRActiveActionSet_t> = [(bring, a.bring_set), (menu, a.menu_set)]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, s)| global(*s))
+            .collect();
         let e = call!(
             self.input,
             UpdateActionState(
-                &mut set,
+                sets.as_mut_ptr(),
                 std::mem::size_of::<VRActiveActionSet_t>() as u32,
-                1
+                sets.len() as u32
             )
         );
         if e != 0 {
