@@ -39,6 +39,8 @@ fn main() -> anyhow::Result<()> {
         init_logging(&args)?;
         tracing::info!("Frame Display {} starting", env!("CARGO_PKG_VERSION"));
         let app = settings::App::new();
+        // displays left off by a crash or forced quit during "headset only": back on
+        blackout::recover();
         // Ask for Screen Recording up front (macOS shows its prompt the first time).
         if let Err(e) = capture::shareable_content() {
             tracing::error!("{e:#}");

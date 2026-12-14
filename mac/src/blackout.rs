@@ -4,9 +4,11 @@
 //! one in the headset) but is blacked out.
 //!
 //! Everything is undone when this is dropped (the headset disconnects, the option is turned
-//! off, Frame Display is turned off), and macOS undoes it by itself if the app quits or
-//! crashes: the display changes are made "for this app only", and a display's colour tables
-//! are restored when the app that set them exits.
+//! off, Frame Display is turned off) and when the app quits from its menu. macOS restores the
+//! blacked-out screen's colours by itself whenever the app exits, but a disconnected display
+//! stays off (the private call ignores "for this app only"): so the displays turned off are
+//! written down, and turned back on at the next start if the app crashed or was killed, or
+//! from the menu ("Turn Mac Displays Back On").
 
 use std::ffi::{c_char, c_void};
 
@@ -42,8 +44,10 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-/// kCGConfigureForAppOnly: reverted when the app exits.
+/// kCGConfigureForAppOnly: reverted when the app exits (mirroring and arrangement).
 const APP_ONLY: u32 = 0;
+/// kCGConfigurePermanently: turning displays back on must outlast the app.
+const PERMANENT: u32 = 2;
 /// kCGNullDirectDisplay: "mirror nothing" (stop mirroring).
 const NO_DISPLAY: u32 = 0;
 
@@ -75,15 +79,15 @@ fn black(id: u32) {
     }
 }
 
-/// Apply display changes "for this app only"; false if macOS refused them.
-fn configure(mut f: impl FnMut(Cfg)) -> bool {
+/// Apply display changes (`option`: app only or permanent); false if macOS refused them.
+fn configure(option: u32, mut f: impl FnMut(Cfg)) -> bool {
     let mut cfg: Cfg = std::ptr::null_mut();
     unsafe {
         if CGBeginDisplayConfiguration(&mut cfg) != 0 {
             return false;
         }
         f(cfg);
-        let err = CGCompleteDisplayConfiguration(cfg, APP_ONLY);
+        let err = CGCompleteDisplayConfiguration(cfg, option);
         if err != 0 {
             warn!("display configuration refused ({err})");
             CGCancelDisplayConfiguration(cfg);
@@ -114,7 +118,7 @@ impl HeadsetOnly {
             let enable = enable_fn();
             let mut tried_off = Vec::new();
             let mut tried_mirror = Vec::new();
-            let ok = configure(|cfg| {
+            let ok = configure(APP_ONLY, |cfg| {
                 for &d in &others {
                     match enable {
                         Some(f) if unsafe { f(cfg, d, false) } == 0 => tried_off.push(d),
@@ -129,6 +133,7 @@ impl HeadsetOnly {
             if ok {
                 off = tried_off;
                 mirrored = tried_mirror;
+                remember_off(&off);
             }
         }
         black(main);
@@ -143,17 +148,63 @@ impl HeadsetOnly {
     }
 }
 
+/// Where the displays turned off are written down (removed once they're back on).
+fn off_file() -> std::path::PathBuf {
+    crate::settings::support_dir().join("displays-turned-off.json")
+}
+
+fn remember_off(ids: &[u32]) {
+    if ids.is_empty() {
+        let _ = std::fs::remove_file(off_file());
+    } else if let Ok(j) = serde_json::to_string(ids) {
+        let _ = std::fs::write(off_file(), j);
+    }
+}
+
+/// Turn displays back on, for good.
+fn turn_on(ids: &[u32]) -> bool {
+    let Some(enable) = enable_fn() else { return false };
+    configure(PERMANENT, |cfg| {
+        for &d in ids {
+            unsafe { enable(cfg, d, true) };
+        }
+    })
+}
+
+/// Displays Frame Display turned off and hasn't turned back on (it crashed or was killed).
+pub fn left_off() -> Vec<u32> {
+    std::fs::read_to_string(off_file())
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default()
+}
+
+/// Turn back on any displays left off (at start, on quit, or from the menu).
+pub fn recover() {
+    let ids = left_off();
+    if ids.is_empty() {
+        return;
+    }
+    if turn_on(&ids) {
+        info!("Mac displays {ids:?} turned back on");
+        remember_off(&[]);
+    } else {
+        warn!("couldn't turn Mac displays {ids:?} back on");
+    }
+}
+
 impl Drop for HeadsetOnly {
     fn drop(&mut self) {
         unsafe { CGDisplayRestoreColorSyncSettings() };
-        if !self.off.is_empty() || !self.mirrored.is_empty() {
-            let enable = enable_fn();
-            configure(|cfg| {
-                for &d in &self.off {
-                    if let Some(f) = enable {
-                        unsafe { f(cfg, d, true) };
-                    }
-                }
+        if !self.off.is_empty() {
+            if turn_on(&self.off) {
+                remember_off(&[]);
+            } else {
+                warn!("couldn't turn Mac displays {:?} back on", self.off);
+            }
+        }
+        if !self.mirrored.is_empty() {
+            configure(APP_ONLY, |cfg| {
                 for &d in &self.mirrored {
                     unsafe { CGConfigureDisplayMirrorOfDisplay(cfg, d, NO_DISPLAY) };
                 }

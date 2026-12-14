@@ -114,7 +114,13 @@ define_class!(
 
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: &NSMenuItem) {
+            crate::blackout::recover(); // never leave the Mac's displays off
             NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        #[unsafe(method(displaysOn:))]
+        fn displays_on(&self, _sender: &NSMenuItem) {
+            crate::blackout::recover();
         }
     }
 );
@@ -311,6 +317,14 @@ impl MenuController {
         let login =
             unsafe { SMAppService::mainAppService().status() } == SMAppServiceStatus::Enabled;
         menu.addItem(&self.item("Open at Login", Some(sel!(toggleLogin:)), 0, login));
+        if !crate::blackout::left_off().is_empty() {
+            menu.addItem(&self.item(
+                "Turn Mac Displays Back On",
+                Some(sel!(displaysOn:)),
+                0,
+                false,
+            ));
+        }
         menu.addItem(&self.item("Show Log", Some(sel!(showLog:)), 0, false));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = self.item("Quit Frame Display", Some(sel!(quit:)), 0, false);
