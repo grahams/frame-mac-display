@@ -74,11 +74,6 @@ of their own, so they can be rebound in SteamVR's controller settings.
   headset's own preference, otherwise the time of day (dark from 7 pm to 7 am). Or pick
   *Light* or *Dark*.
 
-**Mouse into VR** (Settings in the VR menu, or the Mac menu): push the Mac's cursor past the
-outer edge of a screen (where no other display joins it) and it becomes a dot in VR, moved by
-your mouse. Move the dot onto any screen and the Mac's cursor comes back right there. Clicking
-with the dot works on the VR menu. Esc brings the cursor back to where it left.
-
 **Headset only:** while **Show Mac Display in Headset** is on and the headset is connected,
 the Mac's own screens go dark: external monitors and Sidecar are disconnected as if unplugged,
 and the built-in screen is blacked out (it's the one you see in the headset). The menu bar shows

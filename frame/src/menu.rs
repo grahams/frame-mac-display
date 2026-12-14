@@ -171,8 +171,6 @@ pub enum Hit {
     Presets,
     Preset(usize),
     PresetOff,
-    /// The Mac's mouse can leave a screen's outer edge into VR.
-    MouseEscape,
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -637,16 +635,6 @@ fn settings_page(
                 .cloned()
                 .unwrap_or_default();
             setting(chips, hits, labels, y, "Quality", &q, false, Hit::Quality);
-            setting(
-                chips,
-                hits,
-                labels,
-                y,
-                "Mouse into VR",
-                onoff(m.mouse_escape),
-                m.mouse_escape,
-                Hit::MouseEscape,
-            );
         }
         None => {
             labels.push((
@@ -804,18 +792,6 @@ impl Menu {
         }
     }
 
-    /// The button at a point on the panel (texture coordinates, v from the bottom), for the
-    /// Mac's mouse out in VR.
-    pub fn hit_at(&self, uv: [f32; 2]) -> Option<Hit> {
-        let (x, y) = (uv[0] * MENU_W_PX as f32, (1.0 - uv[1]) * self.h_px as f32);
-        self.hits
-            .iter()
-            .find(|((x0, y0, x1, y1), h)| {
-                *h != Hit::Header && x >= *x0 && x <= *x1 && y >= *y0 && y <= *y1
-            })
-            .map(|(_, h)| h.clone())
-    }
-
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -916,7 +892,6 @@ mod tests {
                 resolution: 1,
                 qualities: vec!["High (40 Mbit/s)".into()],
                 quality: 0,
-                mouse_escape: false,
             }),
             bars_pinned: false,
             summon: true,

@@ -81,8 +81,6 @@ pub struct Settings {
     pub port: u16,
     /// Off: not on the network at all (no Bonjour, no connections) until turned on again.
     pub enabled: bool,
-    /// Mouse into VR: the cursor can leave a screen's outer edge and become a dot in VR.
-    pub mouse_escape: bool,
 }
 
 impl Default for Settings {
@@ -97,7 +95,6 @@ impl Default for Settings {
             bitrate_mbps: 40,
             port: proto::DEFAULT_PORT,
             enabled: true,
-            mouse_escape: false,
         }
     }
 }
@@ -155,7 +152,6 @@ impl Settings {
                 .iter()
                 .position(|q| q.1 == self.bitrate_mbps)
                 .unwrap_or(1) as u32,
-            mouse_escape: self.mouse_escape,
         }
     }
 
@@ -176,7 +172,6 @@ impl Settings {
                     self.bitrate_mbps = q.1;
                 }
             }
-            C::MouseEscape(on) => self.mouse_escape = on,
         }
         self.for_headset() != before
     }
@@ -322,13 +317,6 @@ impl App {
         // notify_one keeps a permit when the session is not waiting right now (e.g. it is
         // handling the very message that changed the settings), so the change is never lost.
         self.reconfigure.notify_one();
-    }
-
-    /// Change a setting that doesn't need the stream restarted.
-    pub fn update_settings_quietly(&self, f: impl FnOnce(&mut Settings)) {
-        let mut s = self.settings.lock().unwrap();
-        f(&mut s);
-        s.save();
     }
 
     /// Turn Frame Display on or off (remembered).

@@ -60,13 +60,6 @@ define_class!(
             self.show_power(on);
         }
 
-        #[unsafe(method(toggleMouseEscape:))]
-        fn toggle_mouse_escape(&self, _sender: &NSMenuItem) {
-            let on = !self.ivars().app.settings().mouse_escape;
-            self.ivars().app.update_settings_quietly(|s| s.mouse_escape = on);
-            crate::escape::set_enabled(on);
-        }
-
         #[unsafe(method(toggleMirror:))]
         fn toggle_mirror(&self, _sender: &NSMenuItem) {
             self.ivars().app.update_settings(|s| s.mirror_main = !s.mirror_main);
@@ -263,12 +256,6 @@ impl MenuController {
             Some(sel!(toggleMirror:)),
             0,
             s.mirror_main,
-        ));
-        menu.addItem(&self.item(
-            "Mouse Into VR (past a screen's outer edge)",
-            Some(sel!(toggleMouseEscape:)),
-            0,
-            s.mouse_escape,
         ));
         let counts = (0..=crate::settings::MAX_VIRTUAL as isize)
             .map(|n| {
