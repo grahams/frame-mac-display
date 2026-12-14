@@ -61,6 +61,7 @@ where you point (not while a game is running).
   has and which are portrait. Pick one, or **New session**, then **Connect**. Tapping another
   session while connected switches to it. × deletes a session (tap twice).
 - **Bring screens to me:** every screen comes back in a row in front of you, if any got lost.
+  Pressing in either thumbstick does the same (not while a game is running).
 - **Settings:**
   - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
   - *Headset:* control bars fading or always shown, theme, holding the trigger for the menu,
@@ -70,6 +71,8 @@ where you point (not while a game is running).
   *Light* or *Dark*.
 
 **Mac menu bar:**
+- **Turn Off / Turn On:** while off, the Mac doesn't show up on the network and the headset
+  can't connect (the menu bar icon is dimmed). It stays off until you turn it back on.
 - **Show Mac Display in Headset:** mirrors the Mac's own screen.
 - **Virtual Displays:** sets how many extra monitors there are (0–6).
 - **Resolution and Quality:** set the picture size and the stream's quality.

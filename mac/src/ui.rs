@@ -24,6 +24,8 @@ use crate::settings::QUALITY;
 
 pub struct Ivars {
     app: Arc<App>,
+    /// The menu bar icon, dimmed while turned off.
+    item: std::cell::OnceCell<Retained<NSStatusItem>>,
 }
 
 define_class!(
@@ -43,6 +45,13 @@ define_class!(
     }
 
     impl MenuController {
+        #[unsafe(method(togglePower:))]
+        fn toggle_power(&self, _sender: &NSMenuItem) {
+            let on = !self.ivars().app.settings().enabled;
+            self.ivars().app.set_enabled(on);
+            self.show_power(on);
+        }
+
         #[unsafe(method(toggleMirror:))]
         fn toggle_mirror(&self, _sender: &NSMenuItem) {
             self.ivars().app.update_settings(|s| s.mirror_main = !s.mirror_main);
@@ -104,8 +113,23 @@ define_class!(
 
 impl MenuController {
     fn new(app: Arc<App>, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Ivars { app });
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            app,
+            item: Default::default(),
+        });
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Dim the menu bar icon while turned off.
+    fn show_power(&self, on: bool) {
+        if let Some(b) = self.ivars().item.get().and_then(|i| i.button(self.mtm())) {
+            b.setAppearsDisabled(!on);
+            b.setToolTip(Some(&NSString::from_str(if on {
+                "Frame Display"
+            } else {
+                "Frame Display (off)"
+            })));
+        }
     }
 
     fn item(
@@ -162,7 +186,14 @@ impl MenuController {
         menu.removeAllItems();
 
         self.info(menu, "Frame Display");
+        menu.addItem(&self.item(
+            if s.enabled { "Turn Off" } else { "Turn On" },
+            Some(sel!(togglePower:)),
+            0,
+            false,
+        ));
         match &st.connection {
+            _ if !s.enabled => self.info(menu, "Off: your headset can't connect"),
             Connection::Waiting => self.info(menu, "Waiting for your Steam Frame…"),
             Connection::Connected { device, address } => {
                 self.info(menu, &format!("Connected to {device} ({address})"));
@@ -288,7 +319,10 @@ pub fn run(app: Arc<App>, show_menu: bool) {
             }
             button.setToolTip(Some(&NSString::from_str("Frame Display")));
         }
+        let on = app.settings().enabled;
         let controller = MenuController::new(app, mtm);
+        let _ = controller.ivars().item.set(item.clone());
+        controller.show_power(on);
         let menu = NSMenu::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         controller.rebuild(&menu);

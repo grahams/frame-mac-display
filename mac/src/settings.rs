@@ -79,6 +79,8 @@ pub struct Settings {
     /// Bitrate per display while it changes (static screens send almost nothing).
     pub bitrate_mbps: u32,
     pub port: u16,
+    /// Off: not on the network at all (no Bonjour, no connections) until turned on again.
+    pub enabled: bool,
 }
 
 impl Default for Settings {
@@ -92,6 +94,7 @@ impl Default for Settings {
             fps: 60,
             bitrate_mbps: 40,
             port: proto::DEFAULT_PORT,
+            enabled: true,
         }
     }
 }
@@ -282,6 +285,8 @@ pub struct App {
     pub status: Mutex<Status>,
     /// Signalled when settings change: the current session restarts with them.
     pub reconfigure: Notify,
+    /// Signalled when Frame Display is turned on or off.
+    pub power: Notify,
 }
 
 impl App {
@@ -290,6 +295,7 @@ impl App {
             settings: Mutex::new(Settings::load()),
             status: Mutex::new(Status::default()),
             reconfigure: Notify::new(),
+            power: Notify::new(),
         })
     }
 
@@ -301,6 +307,15 @@ impl App {
         // notify_one keeps a permit when the session is not waiting right now (e.g. it is
         // handling the very message that changed the settings), so the change is never lost.
         self.reconfigure.notify_one();
+    }
+
+    /// Turn Frame Display on or off (remembered).
+    pub fn set_enabled(&self, on: bool) {
+        let mut s = self.settings.lock().unwrap();
+        s.enabled = on;
+        s.save();
+        drop(s);
+        self.power.notify_one();
     }
 
     pub fn settings(&self) -> Settings {

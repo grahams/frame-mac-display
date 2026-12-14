@@ -213,8 +213,9 @@ impl Vr {
         call!(self.overlay, SetOverlayTextureBounds(h, &mut b));
     }
 
-    /// A hand controller (left or right): its device index, and whether its trigger is held.
-    pub fn hand_trigger(&self, right: bool) -> Option<(u32, bool)> {
+    /// A hand controller (left or right): its device index, whether its trigger is held,
+    /// and whether its thumbstick is pressed in.
+    pub fn hand_buttons(&self, right: bool) -> Option<(u32, bool, bool)> {
         let role = if right {
             ETrackedControllerRole_ETrackedControllerRole_TrackedControllerRole_RightHand
         } else {
@@ -239,7 +240,8 @@ impl Vr {
         let pressed =
             st.ulButtonPressed & (1u64 << EVRButtonId_EVRButtonId_k_EButton_SteamVR_Trigger) != 0
                 || st.rAxis[1].x > 0.8;
-        Some((dev, pressed))
+        let stick = st.ulButtonPressed & (1u64 << EVRButtonId_EVRButtonId_k_EButton_Axis0) != 0;
+        Some((dev, pressed, stick))
     }
 
     /// The process with the scene focus (a game), or 0.

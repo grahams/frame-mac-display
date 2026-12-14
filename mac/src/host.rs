@@ -39,11 +39,17 @@ pub fn run(app: Arc<App>) {
         .expect("tokio runtime");
     rt.block_on(async move {
         loop {
+            if !app.settings().enabled {
+                info!("turned off: not listening");
+                app.set_status(|s| s.error = None);
+                app.power.notified().await;
+                continue;
+            }
             if let Err(e) = serve(&app).await {
                 warn!("host: {e:#}");
                 app.set_status(|s| s.error = Some(format!("{e:#}")));
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
 }
@@ -56,7 +62,14 @@ async fn serve(app: &Arc<App>) -> Result<()> {
         .ok();
     info!("listening on UDP port {port} (QUIC); waiting for the Frame");
     app.set_status(|s| s.error = None);
-    while let Some(incoming) = ep.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            i = ep.accept() => match i { Some(i) => i, None => break },
+            _ = app.power.notified() => {
+                if app.settings().enabled { continue }
+                return Ok(()); // turned off: stop listening and advertising
+            }
+        };
         let conn = match incoming.await {
             Ok(c) => c,
             Err(e) => {
@@ -75,6 +88,9 @@ async fn serve(app: &Arc<App>) -> Result<()> {
         match r {
             Ok(()) => info!("session ended"),
             Err(e) => warn!("session ended: {e:#}"),
+        }
+        if !app.settings().enabled {
+            return Ok(());
         }
     }
     Ok(())
@@ -491,6 +507,15 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                 }
             }
             e = conn.closed() => break Err(e.into()),
+            _ = app.power.notified() => {
+                if !app.settings().enabled {
+                    info!("turned off: ending the session");
+                    let _ = net::send_msg(&mut tx, &HostMsg::Error("Frame Display is turned off on the Mac".into())).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    conn.close(0u32.into(), b"turned off");
+                    break Ok(());
+                }
+            }
             _ = app.reconfigure.notified() => {
                 info!("settings changed: restarting the session");
                 conn.close(CLOSE_RECONFIGURE.into(), b"reconfigure");

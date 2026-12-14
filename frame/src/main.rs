@@ -38,8 +38,8 @@ fn main() -> Result<()> {
             for _ in 0..40 {
                 println!(
                     "left {:?}  right {:?}  scene pid {}  dashboard {}",
-                    vr.hand_trigger(false),
-                    vr.hand_trigger(true),
+                    vr.hand_buttons(false),
+                    vr.hand_buttons(true),
                     vr.scene_focus_pid(),
                     vr.dashboard_visible()
                 );

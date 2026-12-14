@@ -1708,6 +1708,12 @@ fn show(
     let headset_look = headset_appearance();
     let mut theme_checked = Instant::now() - Duration::from_secs(60);
     layouts.save(); // older files: written in the sessions format now
+    // Thumbstick pressed in, per hand (to see each new press).
+    let mut stick_was = [false; 2];
+    let mut bring = false;
+    // Last time anything was happening; while idle (no screens, nothing pointed at or held)
+    // the loop wakes far less often, to save battery.
+    let mut lively = Instant::now();
     // Trigger holds per hand (left, right): since when, and whether it began on empty space.
     let mut summon: [Option<(Instant, bool)>; 2] = [None, None];
     if let Some(a) = direct {
@@ -1735,7 +1741,9 @@ fn show(
             }
             // Wait briefly for network events, then drain what is queued.
             let mut batch = Vec::new();
-            match events.recv_timeout(Duration::from_millis(8)) {
+            let idle = screens.is_empty() && lively.elapsed() > Duration::from_secs(2);
+            let wait = Duration::from_millis(if idle { 60 } else { 8 });
+            match events.recv_timeout(wait) {
                 Ok(e) => batch.push(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("network thread ended"),
@@ -2195,20 +2203,7 @@ fn show(
                             armed_delete = Some((i, Instant::now()));
                         }
                     }
-                    MenuEvent::Tap(Hit::Recenter) => {
-                        // lost screens: all of them back in a row in front of you
-                        if hidden {
-                            hidden = false;
-                            layouts.hidden = false;
-                            ghost = None;
-                            vr.hide(stash);
-                            for s in screens.iter_mut() {
-                                s.set_hidden(&vr, false);
-                            }
-                        }
-                        arrange = true;
-                        info!("screens brought to you");
-                    }
+                    MenuEvent::Tap(Hit::Recenter) => bring = true,
                     MenuEvent::Tap(Hit::Main) => {
                         if conn == Conn::Idle {
                             want_connect = true;
@@ -2333,8 +2328,23 @@ fn show(
                 || screens
                     .iter()
                     .any(|s| vr.is_hover_target(s.overlay) || vr.is_hover_target(s.bar));
+            if on_ours || busy {
+                lively = Instant::now();
+            }
+            let free = !vr.dashboard_visible() && vr.scene_focus_pid() == 0;
             for (k, slot) in summon.iter_mut().enumerate() {
-                match vr.hand_trigger(k == 1) {
+                let buttons = vr.hand_buttons(k == 1);
+                // press a thumbstick in: the screens come to you (not in games)
+                let stick = buttons.is_some_and(|b| b.2);
+                if stick && !stick_was[k] && free && !screens.is_empty() {
+                    info!("thumbstick: bringing the screens to you");
+                    bring = true;
+                }
+                stick_was[k] = stick;
+                if stick || buttons.is_some_and(|b| b.1) {
+                    lively = Instant::now();
+                }
+                match buttons.map(|b| (b.0, b.1)) {
                     Some((dev, true)) => {
                         let (t0, blank) = *slot.get_or_insert((
                             Instant::now(),
@@ -2362,6 +2372,21 @@ fn show(
                     }
                     _ => *slot = None,
                 }
+            }
+            if bring {
+                bring = false;
+                // lost screens: all of them back in a row in front of you
+                if hidden {
+                    hidden = false;
+                    layouts.hidden = false;
+                    ghost = None;
+                    vr.hide(stash);
+                    for s in screens.iter_mut() {
+                        s.set_hidden(&vr, false);
+                    }
+                }
+                arrange = true;
+                info!("screens brought to you");
             }
             if arrange {
                 // Keep the screens' current left-to-right order and sizes.
