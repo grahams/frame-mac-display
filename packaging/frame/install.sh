@@ -3,7 +3,10 @@
 #   ./packaging/frame/install.sh              build (if needed) and install
 #   ./packaging/frame/install.sh --uninstall  remove it (keeps your saved screen layout)
 #   ./packaging/frame/install.sh --uninstall --purge   ...and the layout too
-# It then starts with SteamVR; the dashboard's "+" menu entry "Frame Display" closes/reopens it.
+# Options: --steam-library adds it to the Steam library without asking (restarts Steam),
+#          --no-steam-library never asks. Without either it asks, if run in a terminal.
+# It then starts with SteamVR; the dashboard's "+" menu entry "Frame Display" opens it or brings
+# its menu to you.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 data="$HOME/.local/share/frame-mac-display"
@@ -17,14 +20,40 @@ export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
-if [[ "${1:-}" == "--uninstall" ]]; then
+library=ask
+uninstall=false purge=false
+for a in "$@"; do
+    case "$a" in
+        --uninstall) uninstall=true ;;
+        --purge) purge=true ;;
+        --steam-library) library=yes ;;
+        --no-steam-library) library=no ;;
+        *) echo "Unknown option: $a"; exit 2 ;;
+    esac
+done
+
+# Steam library entry: stopping Steam kills this terminal on the Frame (it runs inside Steam),
+# so it's done by add-to-steam.sh in a unit of its own.
+steam_library() {
+    systemctl --user reset-failed frame-display-steam-library 2>/dev/null || true
+    systemd-run --user --quiet --unit=frame-display-steam-library \
+        "$data/add-to-steam.sh" "$@" >/dev/null \
+        && say "Steam restarts in a moment (VR goes away for about a minute). Log: $data/steam-library.log"
+}
+in_library() { grep -qs "Frame Display" "$HOME"/.local/share/Steam/userdata/*/config/shortcuts.vdf; }
+
+if $uninstall; then
     say "Removing Frame Display"
+    if in_library; then
+        echo "The Steam library entry stays until you remove it in Steam (Manage > Remove"
+        echo "non-Steam game from your library)."
+    fi
     systemctl --user disable --now "$unit" 2>/dev/null || true
     rm -f "$unit_dir/$unit" "$apps/frame-display.desktop"
     for size in 48 128 256 512; do rm -f "$icons/${size}x${size}/apps/frame-display.png"; done
     systemctl --user daemon-reload
     rm -rf "$data"
-    [[ "${2:-}" == "--purge" ]] && rm -rf "$HOME/.config/frame-mac-display"
+    $purge && rm -rf "$HOME/.config/frame-mac-display"
     say "Done."
     exit 0
 fi
@@ -70,6 +99,7 @@ say "Steam library artwork"
 mkdir -p "$data/steam-art"
 install -m644 "$repo"/packaging/icon/steam/*.png "$data/steam-art/"
 install -m644 "$repo/packaging/frame/steam_shortcut.py" "$data/steam_shortcut.py"
+install -m755 "$repo/packaging/frame/add-to-steam.sh" "$data/add-to-steam.sh"
 
 say "Service (started from the dashboard entry; runs outside Steam)"
 mkdir -p "$unit_dir"
@@ -84,11 +114,22 @@ fi
 cat <<EOF
 
 Frame Display is installed.
-  * It starts by itself whenever SteamVR starts: your screens appear once the Mac is found.
-  * On the Mac: run Frame Display (menu bar) and tick "Open at Login" so it's always there.
-  * To close the screens: SteamVR dashboard, press +, pick "Frame Display" (pick it again to
-    bring them back). They come back by themselves next time SteamVR starts.
-  * Move a screen: drag the lavender grip under it, or the aqua button to turn it in place (twist your wrist to turn or tilt it; it snaps edge to edge, level and at the same depth as its neighbours). − and + resize, hold the blue button to move all screens together (double-tap it to line them up), the eye keeps control bars showing or lets them fade until you point at a screen, the lavender tray tucks every screen away behind a small icon (click it to bring them back, around wherever you are now), the orchid one curves a screen (flat → slight → medium → strong), the peach one turns a display to portrait or back, the green one adds a display, × (tap twice) removes one.
+  * It starts by itself whenever SteamVR starts and shows its menu in front of you.
+  * On the Mac: install Frame Display from the .dmg, run it (menu bar) and tick "Open at Login".
+  * Lost the menu? SteamVR dashboard, press +, pick "Frame Display": it comes to you. The ×
+    next to Connect in the menu closes the app.
   * Logs: journalctl --user -u frame-display
-  * Remove: $repo/packaging/frame/install.sh --uninstall
+  * Remove: bash this installer again with --uninstall
 EOF
+
+if [[ $library == ask ]]; then
+    if in_library; then
+        library=no   # already there (it launches the program installed just now)
+    elif [[ -t 0 ]]; then
+        echo
+        read -r -p "Add Frame Display to your Steam library? Steam restarts (VR goes away for about a minute) [y/N] " reply
+        [[ $reply == [yY]* ]] && library=yes
+    fi
+fi
+[[ $library == yes ]] && steam_library
+exit 0

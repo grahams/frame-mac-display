@@ -79,7 +79,7 @@ def main():
             "StartDir": f'"{exe.parent}/"',
             "icon": str(icon),
             "ShortcutPath": "",
-            # `launch` opens the screens, or closes them if they are open (like the dashboard entry)
+            # `launch` starts the app, or brings its menu to you if it is running
             "LaunchOptions": "launch",
             "IsHidden": 0,
             "AllowDesktopConfig": 1,

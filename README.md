@@ -28,15 +28,17 @@ app must come from the same release.
 
 ### Steam Frame
 
-In Desktop Mode, open a terminal:
+Download `Frame-Display-…-steam-frame-installer.sh` on the headset, open a terminal (Konsole)
+and run it:
 
 ```bash
-tar xzf frame-display-v*-steam-frame.tar.gz
-cd frame-display-v*-steam-frame
-./packaging/frame/install.sh
+bash ~/Downloads/Frame-Display-v*-steam-frame-installer.sh
 ```
 
-Everything goes into your home folder; the system isn't touched.
+At the end it offers to add **Frame Display** to your Steam library (with artwork), so you can
+also start it from there. That restarts Steam, so VR goes away for about a minute. Everything
+goes into your home folder; the system isn't touched. To update, run the newer installer the
+same way. (The `…-steam-frame.tar.gz` download holds the same files, for unpacking by hand.)
 
 **There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts and shows
 its menu. On the Mac, tick **Open at Login** in the menu so its side is always there too. To
@@ -44,10 +46,9 @@ close Frame Display, tap the × next to Connect in its menu. To open it again, o
 menu in front of you while it runs, open the SteamVR dashboard, click **+**, then **Frame
 Display**. It comes back by itself the next time SteamVR starts.
 
-- **Steam library entry (optional):** stop Steam first, then run
-  `python3 ~/.local/share/frame-mac-display/steam_shortcut.py` (`--remove` takes it out again).
-- **Uninstall:** `./packaging/frame/install.sh --uninstall`. Add `--purge` to forget the
-  screen layout too.
+- **Steam library entry later:** run the installer again with `--steam-library`.
+- **Uninstall:** run the installer with `--uninstall`. Add `--purge` to forget the screen
+  layout too. Remove the library entry in Steam (Manage → Remove non-Steam game).
 
 Both devices need to be on the same network. For the smoothest picture, connect the Mac by
 Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
@@ -143,8 +144,10 @@ Logs:
 - **Mac:** `~/Library/Logs/Frame Display.log`
 - **Frame:** `journalctl --user -u frame-display`
 
-To release, bump `version` in `Cargo.toml` and push a matching tag (`v0.1.0`). CI builds the
-`.dmg` and the Frame package and publishes them.
+**Releases are automatic:** every push to `main` builds the `.dmg` and the Frame installer and
+publishes them as a GitHub release. The version is the one in `Cargo.toml` if it hasn't been
+released yet, otherwise the next patch number (0.4.0, 0.4.1, …); set a new version there to
+start a new series. Put `[skip release]` in a commit message to push without releasing.
 
 ## License
 

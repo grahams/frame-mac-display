@@ -1,49 +1,90 @@
 name: Release
-# Push a tag like v0.1.0: builds the Mac app (.dmg) and the Steam Frame package, and publishes
-# them as a GitHub release. The tag must match the version in Cargo.toml.
+# Every push to main (a merged pull request, say) publishes a GitHub release with the Mac app
+# (.dmg) and the Steam Frame installer.
+#
+# Version: the one in Cargo.toml if it hasn't been released yet, else the next patch number
+# after the newest release with the same major.minor (0.4.0, 0.4.1, 0.4.2…). To start a new
+# series, set the new version in Cargo.toml. Bump PROTOCOL_VERSION too if the messages changed.
+# Put [skip release] in the commit message to push without releasing.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    if: ${{ !contains(github.event.head_commit.message, '[skip release]') }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if ! git rev-parse -q --verify "refs/tags/v$base" >/dev/null; then
+            v=$base
+          else
+            mm=${base%.*}
+            last=$(git tag -l "v$mm.*" | sed "s/^v$mm\.//" | grep -E '^[0-9]+$' | sort -n | tail -1)
+            v="$mm.$((last + 1))"
+          fi
+          echo "Releasing $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
   frame:
-    name: Steam Frame package (linux arm64)
+    name: Steam Frame installer (linux arm64)
+    needs: version
     runs-on: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libclang-dev linux-libc-dev
       - run: sudo cp frame/v4l2-headers/*.h /usr/include/linux/
       - uses: dtolnay/rust-toolchain@stable
-      - name: Version matches tag
-        run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml has $v, tag is $GITHUB_REF_NAME"; exit 1; }
+      - name: Set version
+        run: sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
       - run: cargo test --release -p proto -p frame-display
       - run: cargo build --release -p frame-display
       - name: Package
         run: |
-          d=frame-display-$GITHUB_REF_NAME-steam-frame
+          d=frame-display-v$VERSION-steam-frame
           mkdir -p $d/packaging
           cp target/release/frame-display $d/
           cp -r packaging/frame packaging/icon $d/packaging/
           cp README.md LICENSE $d/
           tar czf $d.tar.gz $d
+          packaging/frame/make-installer.sh $d.tar.gz Frame-Display-v$VERSION-steam-frame-installer.sh
       - uses: actions/upload-artifact@v4
         with:
           name: frame
-          path: frame-display-*-steam-frame.tar.gz
+          path: |
+            frame-display-*-steam-frame.tar.gz
+            Frame-Display-*-installer.sh
 
   mac:
     name: Mac app (universal)
+    needs: version
     runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Set version
+        run: sed -i '' "1,/^version = \".*\"/s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
       - run: cargo test --release -p proto -p frame-display-mac
       - run: UNIVERSAL=1 packaging/mac/bundle.sh
       - name: Disk image
@@ -52,15 +93,17 @@ jobs:
           cp -R "target/Frame Display.app" dmg/
           ln -s /Applications dmg/Applications
           hdiutil create -volname "Frame Display" -srcfolder dmg -ov -format UDZO \
-            "Frame-Display-$GITHUB_REF_NAME-mac.dmg"
+            "Frame-Display-v$VERSION-mac.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: mac
           path: Frame-Display-*-mac.dmg
 
   release:
-    needs: [frame, mac]
+    needs: [version, frame, mac]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -71,5 +114,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --title "Frame Display $GITHUB_REF_NAME" \
-            --notes-file packaging/RELEASE_NOTES.md
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" \
+            --title "Frame Display v$VERSION" \
+            --notes-file packaging/RELEASE_NOTES.md --generate-notes

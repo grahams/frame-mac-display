@@ -5,7 +5,9 @@ placed anywhere in your room.
 - `Frame-Display-…-mac.dmg`: the Mac menu bar app (macOS 14+, Apple Silicon and Intel). It isn't
   notarized: after copying it to Applications, run
   `xattr -dr com.apple.quarantine "/Applications/Frame Display.app"` once.
-- `frame-display-…-steam-frame.tar.gz`: the headset app. Unpack it and run
-  `./packaging/frame/install.sh`, then start it from the SteamVR dashboard's **+** menu.
+- `Frame-Display-…-steam-frame-installer.sh`: the headset app. Download it on the Frame, then
+  in a terminal run `bash ~/Downloads/Frame-Display-v*-steam-frame-installer.sh`. It can add
+  Frame Display to your Steam library too. It starts with SteamVR from then on.
+- `frame-display-…-steam-frame.tar.gz`: the same headset files, to unpack by hand.
 
 Install both from the same release. See the README for setup and the controls.
