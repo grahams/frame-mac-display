@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Frame Display
+Comment=Your Mac's screens around you. Launch again to close them.
+Exec=@BINARY@ launch
+Icon=frame-display
+Terminal=false
+Categories=Utility;

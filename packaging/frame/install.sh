@@ -1,0 +1,82 @@
+#!/bin/bash
+# Install Frame Display on the Steam Frame (user-local; nothing outside $HOME).
+#   ./packaging/frame/install.sh              build (if needed) and install
+#   ./packaging/frame/install.sh --uninstall  remove it (keeps your saved screen layout)
+#   ./packaging/frame/install.sh --uninstall --purge   ...and the layout too
+# It then appears in the SteamVR dashboard's "+" menu as "Frame Display".
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/../.." && pwd)"
+data="$HOME/.local/share/frame-mac-display"
+bin="$data/bin/frame-display"
+apps="$HOME/.local/share/applications"
+icons="$HOME/.local/share/icons/hicolor"
+unit_dir="$HOME/.config/systemd/user"
+unit=frame-display.service
+# The user's own systemd, even from a shell without a session bus set.
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
+
+if [[ "${1:-}" == "--uninstall" ]]; then
+    say "Removing Frame Display"
+    systemctl --user stop "$unit" 2>/dev/null || true
+    rm -f "$unit_dir/$unit" "$apps/frame-display.desktop"
+    for size in 48 128 256 512; do rm -f "$icons/${size}x${size}/apps/frame-display.png"; done
+    systemctl --user daemon-reload
+    rm -rf "$data"
+    [[ "${2:-}" == "--purge" ]] && rm -rf "$HOME/.config/frame-mac-display"
+    say "Done."
+    exit 0
+fi
+
+[[ "$(uname -m)" == aarch64 ]] || { echo "This installs the Steam Frame side (aarch64 Linux)."; exit 1; }
+
+# A prebuilt binary next to this script (release tarball), else build from source.
+if [[ -x "$repo/frame-display" ]]; then
+    src="$repo/frame-display"
+else
+    say "Building (release)"
+    cargo="$(command -v cargo || echo "$HOME/.cargo/bin/cargo")"
+    [[ -x "$cargo" ]] || { echo "Rust is needed to build: https://rustup.rs"; exit 1; }
+    (cd "$repo" && "$cargo" build --release -p frame-display)
+    src="$repo/target/release/frame-display"
+fi
+
+say "Program"
+was_running=false
+systemctl --user is-active --quiet "$unit" && { was_running=true; systemctl --user stop "$unit"; }
+install -Dm755 "$src" "$bin.tmp" && mv "$bin.tmp" "$bin"
+
+say "SteamVR dashboard entry (+ > Frame Display) and icons"
+icon="$repo/packaging/icon/icon_1024.png"
+py="$(command -v python3)"
+for size in 48 128 256 512; do
+    mkdir -p "$icons/${size}x${size}/apps"
+    "$py" - "$icon" "$icons/${size}x${size}/apps/frame-display.png" "$size" <<'PY' 2>/dev/null \
+        || install -Dm644 "$repo/packaging/icon/frame-display.png" "$icons/${size}x${size}/apps/frame-display.png"
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).resize((int(sys.argv[3]),) * 2, Image.LANCZOS).save(sys.argv[2])
+PY
+done
+mkdir -p "$apps"
+sed "s|@BINARY@|$bin|" "$repo/packaging/frame/frame-display.desktop" > "$apps/frame-display.desktop.tmp"
+chmod 644 "$apps/frame-display.desktop.tmp"; mv "$apps/frame-display.desktop.tmp" "$apps/frame-display.desktop"
+command -v update-desktop-database >/dev/null && update-desktop-database "$apps" || true
+command -v gtk-update-icon-cache >/dev/null && [[ -f "$icons/index.theme" ]] && gtk-update-icon-cache -q "$icons" || true
+
+say "Service (started from the dashboard entry; runs outside Steam)"
+mkdir -p "$unit_dir"
+sed "s|@BINARY@|$bin|" "$repo/packaging/frame/$unit" > "$unit_dir/$unit"
+systemctl --user daemon-reload
+$was_running && systemctl --user start "$unit"
+
+cat <<EOF
+
+Frame Display is installed.
+  * In VR: open the dashboard, press +, pick "Frame Display". Pick it again to close the screens.
+  * On the Mac: run Frame Display (menu bar). The headset finds it by itself.
+  * Move a screen: drag the yellow bar under it. Scroll on the bar to resize (up/down) or curve it.
+  * Logs: journalctl --user -u frame-display
+  * Remove: $repo/packaging/frame/install.sh --uninstall
+EOF

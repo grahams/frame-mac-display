@@ -31,14 +31,51 @@ fn main() -> Result<()> {
         Some("play") => play::run(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("connect") => client::run(&args[1..]),
+        Some("launch") => launch(),
         _ => {
             eprintln!(
-                "frame-display {}\n\nUsage:\n  frame-display connect [MAC] [--width-m M] [--dist M] [--seconds N] [--snapshot FILE.ppm]\n      Show the Mac's displays as screens around you. Finds the Mac on the network\n      (Frame Display must be running on it) unless an address is given.\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).",
+                "frame-display {}\n\nUsage:\n  frame-display launch\n      What the SteamVR dashboard entry runs: start the screens (the frame-display\n      service), or close them if they are already open.\n  frame-display connect [MAC] [--width-m M] [--dist M] [--seconds N] [--snapshot FILE.ppm]\n      Show the Mac's displays as screens around you. Finds the Mac on the network\n      (Frame Display must be running on it) unless an address is given.\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
         }
     }
+}
+
+/// The launcher entry: toggle the `frame-display` user service. It runs outside Steam's
+/// cgroup, so the screens survive the launcher process and close cleanly on their own.
+fn launch() -> Result<()> {
+    const UNIT: &str = "frame-display.service";
+    // The user's own systemd, whatever environment the launcher gave us.
+    let run = format!("/run/user/{}", unsafe { libc_getuid() });
+    // SAFETY: single-threaded at this point.
+    unsafe {
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={run}/bus"));
+        std::env::set_var("XDG_RUNTIME_DIR", run);
+    }
+    let active = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", UNIT])
+        .status()
+        .is_ok_and(|s| s.success());
+    let verb = if active { "stop" } else { "start" };
+    let st = std::process::Command::new("systemctl")
+        .args(["--user", verb, UNIT])
+        .status()?;
+    anyhow::ensure!(st.success(), "systemctl --user {verb} {UNIT} failed");
+    eprintln!(
+        "frame-display: {}",
+        if active {
+            "screens closed"
+        } else {
+            "screens opening"
+        }
+    );
+    Ok(())
+}
+
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
 }
 
 #[cfg(target_os = "linux")]

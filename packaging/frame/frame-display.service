@@ -1,0 +1,15 @@
+[Unit]
+Description=Frame Display: your Mac's screens in VR
+Documentation=https://github.com/roylet/frame-mac-display
+# A crash loop (e.g. SteamVR gone) gives up instead of spinning.
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+ExecStart=@BINARY@ connect
+# Exits by itself when SteamVR quits; restart only after a crash.
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+Nice=0
