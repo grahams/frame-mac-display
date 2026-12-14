@@ -19,38 +19,129 @@ pub struct Placement {
     pub width_m: f32,
     /// 0 = flat. OpenVR curvature (fraction of a circle the overlay spans).
     pub curvature: f32,
+    /// Tilt: positive turns the screen's face downwards (for a screen above you). Screens never
+    /// roll: their top edge stays level.
+    #[serde(default)]
+    pub pitch: f32,
+}
+
+pub type Mat3 = [[f32; 3]; 3];
+
+pub fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
+    let mut m = [[0.0; 3]; 3];
+    for (r, row) in m.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..3).map(|k| a[r][k] * b[k][c]).sum();
+        }
+    }
+    m
+}
+
+pub fn transpose(a: &Mat3) -> Mat3 {
+    [0, 1, 2].map(|r| [0, 1, 2].map(|c| a[c][r]))
+}
+
+/// The rotation part of an OpenVR pose.
+pub fn rotation_of(m: &HmdMatrix34_t) -> Mat3 {
+    [0, 1, 2].map(|r| [0, 1, 2].map(|c| m.m[r][c]))
+}
+
+fn wrap(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
 impl Placement {
+    pub fn new(pos: [f32; 3], width_m: f32) -> Self {
+        Placement {
+            pos,
+            yaw: 0.0,
+            width_m,
+            curvature: 0.0,
+            pitch: 0.0,
+        }
+    }
+
+    /// Yaw about +Y, then pitch about the screen's own X axis.
+    pub fn rotation(&self) -> Mat3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        [
+            [cy, sy * sp, sy * cp],
+            [0.0, cp, -sp],
+            [-sy, cy * sp, cy * cp],
+        ]
+    }
+
+    /// Take yaw and pitch from any rotation (e.g. the controller's while dragging); its roll
+    /// is dropped so the screen stays level.
+    pub fn set_rotation(&mut self, r: &Mat3) {
+        let n = [r[0][2], r[1][2], r[2][2]]; // where the screen faces
+        self.pitch = (-n[1]).clamp(-1.0, 1.0).asin().clamp(-1.4, 1.4);
+        if n[0].hypot(n[2]) > 1e-4 {
+            self.yaw = n[0].atan2(n[2]);
+        }
+    }
+
+    fn pose(&self, local: [f32; 3]) -> HmdMatrix34_t {
+        let r = self.rotation();
+        let t = [0, 1, 2].map(|i| self.pos[i] + (0..3).map(|k| r[i][k] * local[k]).sum::<f32>());
+        HmdMatrix34_t {
+            m: [0, 1, 2].map(|i| [r[i][0], r[i][1], r[i][2], t[i]]),
+        }
+    }
+
     pub fn transform(&self) -> HmdMatrix34_t {
-        let (s, c) = self.yaw.sin_cos();
-        let [x, y, z] = self.pos;
-        HmdMatrix34_t {
-            m: [[c, 0.0, s, x], [0.0, 1.0, 0.0, y], [-s, 0.0, c, z]],
-        }
+        self.pose([0.0; 3])
     }
 
-    /// The same screen's grab bar: centred just under the bottom edge, slightly in front.
+    /// The same screen's bar: centred just under the bottom edge, slightly in front.
     pub fn bar_transform(&self, screen_height_m: f32, bar_height_m: f32) -> HmdMatrix34_t {
-        let (s, c) = self.yaw.sin_cos();
-        let [x, y, z] = self.pos;
-        let dy = -(screen_height_m / 2.0 + 0.02 + bar_height_m / 2.0);
-        let fwd = 0.01; // towards the viewer, along the screen's +Z
-        HmdMatrix34_t {
-            m: [
-                [c, 0.0, s, x + s * fwd],
-                [0.0, 1.0, 0.0, y + dy],
-                [-s, 0.0, c, z + c * fwd],
-            ],
-        }
+        self.pose([
+            0.0,
+            -(screen_height_m / 2.0 + 0.02 + bar_height_m / 2.0),
+            0.01,
+        ])
     }
 
-    /// Turn to face a point (the headset), keeping the screen upright.
+    /// Turn to face a point (the headset), upright.
     pub fn face(&mut self, eye: [f32; 3]) {
         let (dx, dz) = (eye[0] - self.pos[0], eye[2] - self.pos[2]);
         if dx.hypot(dz) > 0.05 {
             self.yaw = dx.atan2(dz);
         }
+        self.pitch = 0.0;
+    }
+
+    /// Nearly facing the viewer → exactly facing; nearly upright → exactly upright.
+    pub fn square_up(&mut self, eye: [f32; 3]) {
+        let (dx, dz) = (eye[0] - self.pos[0], eye[2] - self.pos[2]);
+        if dx.hypot(dz) > 0.05 {
+            let facing = dx.atan2(dz);
+            if wrap(self.yaw - facing).abs() < 10f32.to_radians() {
+                self.yaw = facing;
+            }
+        }
+        if self.pitch.abs() < 6f32.to_radians() {
+            self.pitch = 0.0;
+        }
+    }
+
+    /// The next spot to the viewer's right of this screen, at the same distance and height,
+    /// for a new screen of width `w`.
+    pub fn beside(&self, eye: [f32; 3], w: f32) -> Placement {
+        let (dx, dz) = (self.pos[0] - eye[0], self.pos[2] - eye[2]);
+        let dist = dx.hypot(dz).max(0.3);
+        let a = dx.atan2(dz) - (self.width_m / 2.0 + 0.05 + w / 2.0) / dist;
+        let mut p = Placement::new(
+            [
+                eye[0] + a.sin() * dist,
+                self.pos[1],
+                eye[2] + a.cos() * dist,
+            ],
+            w,
+        );
+        p.face(eye);
+        p
     }
 }
 
@@ -100,6 +191,7 @@ pub fn arrange_row(
                 yaw: 0.0,
                 width_m: w,
                 curvature: curvature.get(i).copied().unwrap_or(0.0),
+                pitch: 0.0,
             };
             p.face(eye);
             p
@@ -134,7 +226,7 @@ pub fn snap(p: &mut Placement, others: &[Placement], eye: [f32; 3]) {
         p.pos[0] = eye[0] + (p.pos[0] - eye[0]) * k;
         p.pos[2] = eye[2] + (p.pos[2] - eye[2]) * k;
     }
-    p.face(eye);
+    p.square_up(eye);
 }
 
 /// Default arrangement: a gentle arc around the viewer, the first screen straight ahead and the
@@ -175,6 +267,7 @@ pub fn default_placements(
             yaw: 0.0,
             width_m: w,
             curvature: 0.0,
+            pitch: 0.0,
         };
         p.face(eye);
         out.push(p);
@@ -264,12 +357,14 @@ mod tests {
             yaw: 0.0,
             width_m: 1.0,
             curvature: 0.0,
+            pitch: 0.0,
         };
         let mut p = Placement {
             pos: [1.0, 1.34, -0.5],
             yaw: 0.0,
             width_m: 1.0,
             curvature: 0.0,
+            pitch: 0.0,
         };
         snap(&mut p, &[other], eye);
         assert!((p.pos[1] - 1.3).abs() < 1e-6);
@@ -280,9 +375,45 @@ mod tests {
             yaw: 0.0,
             width_m: 1.0,
             curvature: 0.0,
+            pitch: 0.0,
         };
         snap(&mut far, &[other], eye);
         assert_eq!(far.pos[1], 2.0);
+    }
+
+    #[test]
+    fn rotation_roundtrip_and_old_files() {
+        let mut p = Placement::new([0.0, 1.0, -1.0], 1.0);
+        p.yaw = 0.7;
+        p.pitch = -0.3;
+        let r = p.rotation();
+        let mut q = Placement::new([0.0; 3], 1.0);
+        q.set_rotation(&r);
+        assert!((q.yaw - 0.7).abs() < 1e-5 && (q.pitch + 0.3).abs() < 1e-5);
+        // orthonormal
+        let i = mat_mul(&r, &transpose(&r));
+        assert!((0..3).all(|k| (i[k][k] - 1.0).abs() < 1e-5));
+        // files written before pitch existed still load
+        let old: Placement =
+            serde_json::from_str(r#"{"pos":[0,1,2],"yaw":0.5,"width_m":1.0,"curvature":0.0}"#)
+                .unwrap();
+        assert_eq!(old.pitch, 0.0);
+    }
+
+    #[test]
+    fn square_up_snaps_small_angles_only() {
+        let eye = [0.0, 1.4, 0.0];
+        let mut p = Placement::new([0.0, 1.4, -1.0], 1.0);
+        p.face(eye);
+        let facing = p.yaw;
+        p.yaw += 0.1;
+        p.pitch = 0.05;
+        p.square_up(eye);
+        assert!((p.yaw - facing).abs() < 1e-6 && p.pitch == 0.0);
+        p.yaw += 0.5;
+        p.pitch = 0.4;
+        p.square_up(eye);
+        assert!((p.yaw - facing - 0.5).abs() < 1e-6 && p.pitch == 0.4);
     }
 
     #[test]
@@ -295,6 +426,7 @@ mod tests {
                 yaw: 0.5,
                 width_m: 1.2,
                 curvature: 0.1,
+                pitch: 0.0,
             },
         );
         let b = serde_json::to_vec(&l).unwrap();

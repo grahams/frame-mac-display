@@ -190,6 +190,8 @@ fn advertise(port: u16) -> Result<Advertisement> {
 struct Stream {
     info: DisplayInfo,
     cg_id: u32,
+    /// Virtual display number, or None for the main display.
+    slot: Option<u32>,
     encoder: Arc<Encoder>,
     _capture: Capture,
 }
@@ -206,19 +208,20 @@ impl Drop for MainThreadDisplays {
 }
 
 fn create_virtual_displays(s: &Settings) -> Result<MainThreadDisplays> {
-    let (count, res, fps) = (s.virtual_displays.min(4), s.resolution, s.fps);
+    let (slots, res, fps) = (s.slots(), s.resolution, s.fps);
     let made: Arc<Mutex<Option<Result<Vec<VirtualDisplay>>>>> = Arc::default();
     let out = made.clone();
     DispatchQueue::main().exec_sync(move || {
-        let r = (0..count)
-            .map(|i| {
+        let r = slots
+            .iter()
+            .map(|&slot| {
                 VirtualDisplay::create(
-                    &format!("Frame Display {}", i + 1),
+                    &format!("Frame Display {slot}"),
                     res.width,
                     res.height,
                     fps as f64,
                     res.hidpi,
-                    0x1000 + i,
+                    0x1000 + slot - 1, // the serial number macOS remembers the arrangement by
                 )
             })
             .collect();
@@ -258,21 +261,28 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
 
     // Which displays to stream: main (mirror) and the virtual ones.
     let virtuals = create_virtual_displays(&s)?;
-    // (display id, name, kind, pixel size, scale)
+    // (display id, name, kind, pixel size, scale, virtual display slot)
     #[allow(clippy::type_complexity)]
-    let mut targets: Vec<(u32, String, DisplayKind, (u32, u32), f32)> = Vec::new();
+    let mut targets: Vec<(u32, String, DisplayKind, (u32, u32), f32, Option<u32>)> = Vec::new();
     if s.mirror_main {
         let id = objc2_core_graphics::CGMainDisplayID();
         let px = capture::display_pixels(id)?;
-        targets.push((id, "Mac display".into(), DisplayKind::Mirror, px, 2.0));
+        targets.push((id, "Mac display".into(), DisplayKind::Mirror, px, 2.0, None));
     }
-    for v in virtuals.0.as_deref().unwrap_or_default() {
+    for (v, slot) in virtuals
+        .0
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .zip(s.slots())
+    {
         targets.push((
             v.display_id,
             v.name.clone(),
             DisplayKind::Virtual,
             v.pixel_size(),
             if v.hidpi { 2.0 } else { 1.0 },
+            Some(slot),
         ));
     }
     if targets.is_empty() {
@@ -297,7 +307,7 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
 
     let (frames_tx, mut frames_rx) = tokio::sync::mpsc::unbounded_channel::<EncodedFrame>();
     let mut streams = Vec::new();
-    for (i, (cg_id, name, kind, (pw, ph), scale)) in targets.into_iter().enumerate() {
+    for (i, (cg_id, name, kind, (pw, ph), scale, slot)) in targets.into_iter().enumerate() {
         // Cap the stream at 4K wide; keep 4:2:0-friendly even sizes.
         let f = (3840.0 / pw as f64).min(1.0);
         let (w, h) = (((pw as f64 * f) as u32) & !1, ((ph as f64 * f) as u32) & !1);
@@ -324,6 +334,7 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         streams.push(Stream {
             info,
             cg_id,
+            slot,
             encoder,
             _capture: cap,
         });
@@ -398,6 +409,17 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                         injector.button(id, button, down, x, y);
                     },
                     ClientMsg::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
+                    ClientMsg::AddDisplay => {
+                        let mut added = false;
+                        app.update_settings(|s| added = s.add_slot());
+                        info!("headset: add a display ({})", if added { "ok" } else { "already at the maximum" });
+                    }
+                    ClientMsg::RemoveDisplay { display } => {
+                        if let Some(slot) = streams.get(display as usize).and_then(|s| s.slot) {
+                            info!("headset: remove Frame Display {slot}");
+                            app.update_settings(|s| s.remove_slot(slot));
+                        }
+                    }
                     other => info!("client: {other:?} (not handled yet)"),
                 }
             }

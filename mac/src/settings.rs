@@ -67,8 +67,11 @@ impl Resolution {
 pub struct Settings {
     /// Show the Mac's main display in the headset.
     pub mirror_main: bool,
-    /// Extra virtual displays that extend the desktop (0–4).
+    /// Number of virtual displays (older settings files; `slots` wins when present).
     pub virtual_displays: u32,
+    /// Which virtual displays exist, by number ("Frame Display 2" is slot 2). Kept stable so
+    /// removing one display leaves the others (and their windows and placement) alone.
+    pub slots: Option<Vec<u32>>,
     pub resolution: Resolution,
     pub fps: u32,
     /// Bitrate per display while it changes (static screens send almost nothing).
@@ -81,6 +84,7 @@ impl Default for Settings {
         Settings {
             mirror_main: true,
             virtual_displays: 2,
+            slots: None,
             resolution: Resolution::PRESETS[0],
             fps: 60,
             bitrate_mbps: 40,
@@ -103,7 +107,50 @@ pub fn log_path() -> PathBuf {
     home.join("Library/Logs/Frame Display.log")
 }
 
+pub const MAX_VIRTUAL: usize = 6;
+
 impl Settings {
+    pub fn slots(&self) -> Vec<u32> {
+        self.slots
+            .clone()
+            .unwrap_or_else(|| (1..=self.virtual_displays.min(MAX_VIRTUAL as u32)).collect())
+    }
+
+    fn set_slots(&mut self, mut v: Vec<u32>) {
+        v.sort_unstable();
+        v.dedup();
+        self.virtual_displays = v.len() as u32;
+        self.slots = Some(v);
+    }
+
+    /// Add the lowest free slot. False if already at the maximum.
+    pub fn add_slot(&mut self) -> bool {
+        let mut v = self.slots();
+        if v.len() >= MAX_VIRTUAL {
+            return false;
+        }
+        let free = (1..).find(|n| !v.contains(n)).unwrap();
+        v.push(free);
+        self.set_slots(v);
+        true
+    }
+
+    pub fn remove_slot(&mut self, slot: u32) {
+        let v = self.slots().into_iter().filter(|&s| s != slot).collect();
+        self.set_slots(v);
+    }
+
+    /// Menu: "N displays". Keeps existing ones, removing the highest or adding the lowest free.
+    pub fn set_count(&mut self, n: usize) {
+        let mut v = self.slots();
+        v.truncate(n.min(MAX_VIRTUAL));
+        while v.len() < n.min(MAX_VIRTUAL) {
+            let free = (1..).find(|k| !v.contains(k)).unwrap();
+            v.push(free);
+        }
+        self.set_slots(v);
+    }
+
     fn path() -> PathBuf {
         support_dir().join("settings.json")
     }
@@ -174,5 +221,28 @@ impl App {
 
     pub fn set_status(&self, f: impl FnOnce(&mut Status)) {
         f(&mut self.status.lock().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_stay_stable() {
+        let mut s = Settings {
+            virtual_displays: 3,
+            ..Default::default()
+        };
+        assert_eq!(s.slots(), vec![1, 2, 3]);
+        s.remove_slot(2);
+        assert_eq!(s.slots(), vec![1, 3]);
+        assert!(s.add_slot());
+        assert_eq!(s.slots(), vec![1, 2, 3]);
+        s.set_count(1);
+        assert_eq!(s.slots(), vec![1]);
+        s.set_count(MAX_VIRTUAL + 3);
+        assert_eq!(s.slots().len(), MAX_VIRTUAL);
+        assert!(!s.add_slot());
     }
 }

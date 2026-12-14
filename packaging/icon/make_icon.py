@@ -9,7 +9,7 @@ Writes:
   frame-display.png   256 px icon for the SteamVR dashboard / Linux
 The Mac build turns icon_1024.png into AppIcon.icns with iconutil (see bundle.sh).
 
-Style: flat saturated colours, thick black outlines, hard offset shadows (no blur, no
+Style: flat soft (pastel) colours, thick black outlines, hard offset shadows (no blur, no
 gradients). The palette is shared with the VR grab bar (frame/src/client.rs).
 """
 
@@ -23,10 +23,11 @@ SS = 4  # supersampling
 
 INK = (17, 17, 17, 255)
 CREAM = (255, 244, 224, 255)
-YELLOW = (255, 214, 10, 255)
-PINK = (255, 92, 168, 255)
-CYAN = (56, 200, 255, 255)
-LIME = (163, 230, 53, 255)
+LAVENDER = (201, 184, 255, 255)
+PINK = (255, 179, 209, 255)
+SKY = (159, 216, 255, 255)
+MINT = (158, 230, 196, 255)
+PEACH = (255, 214, 170, 255)
 WHITE = (255, 255, 255, 255)
 
 
@@ -74,7 +75,7 @@ def brutal_screen(d, q, fill, S, stroke, shadow):
     strip = [q[0], q[1], on_quad(q, 1, 0.2), on_quad(q, 0, 0.2)]
     d.polygon(strip, fill=INK)
     strip_h = abs(on_quad(q, 0.2, 0.2)[1] - on_quad(q, 0.2, 0)[1])
-    for i, c in enumerate((PINK, YELLOW, LIME)):
+    for i, c in enumerate((PINK, PEACH, MINT)):
         cx, cy = on_quad(q, 0.14 + i * 0.11, 0.1)
         r = min(S * 0.009, strip_h * 0.28)
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c)
@@ -95,15 +96,15 @@ def app_icon(px=1024):
     # the tile itself: cream with a black border and a hard shadow
     box = [inset, inset, S - inset - shadow, S - inset - shadow]
     d.rounded_rectangle(shift_box(box, shadow), radius=radius, fill=INK)
-    d.rounded_rectangle(box, radius=radius, fill=YELLOW, outline=INK, width=stroke)
+    d.rounded_rectangle(box, radius=radius, fill=LAVENDER, outline=INK, width=stroke)
     cx = (box[0] + box[2]) / 2
     cy = (box[1] + box[3]) / 2 - S * 0.03
     side_w, side_h, yaw = S * 0.17, S * 0.22, math.radians(42)
     left = screen_quad(cx - S * 0.245, cy, side_w, side_h, yaw, 0.9)
     right = screen_quad(cx + S * 0.245, cy, side_w, side_h, -yaw, 0.9)
     centre = screen_quad(cx, cy, S * 0.27, S * 0.2, 0.0, 0.9)
-    brutal_screen(d, left, CYAN, S, stroke, shadow)
-    brutal_screen(d, right, LIME, S, stroke, shadow)
+    brutal_screen(d, left, SKY, S, stroke, shadow)
+    brutal_screen(d, right, MINT, S, stroke, shadow)
     brutal_screen(d, centre, PINK, S, stroke, shadow)
     # grab bar under the centre screen (the app's handle in VR)
     bw, bh = S * 0.16, S * 0.065

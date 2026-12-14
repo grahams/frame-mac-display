@@ -107,6 +107,12 @@ pub enum ClientMsg {
     Ping {
         t_us: u64,
     },
+    /// Add another virtual display (the Mac picks the next free one).
+    AddDisplay,
+    /// Remove this virtual display (the main display is not removable).
+    RemoveDisplay {
+        display: DisplayId,
+    },
 }
 
 /// Messages from the Mac (host) to the Frame (client).

@@ -55,7 +55,7 @@ define_class!(
         #[unsafe(method(setVirtualCount:))]
         fn set_virtual_count(&self, sender: &NSMenuItem) {
             let n = sender.tag() as u32;
-            self.ivars().app.update_settings(|s| s.virtual_displays = n);
+            self.ivars().app.update_settings(|s| s.set_count(n as usize));
         }
 
         #[unsafe(method(setResolution:))]
@@ -198,7 +198,7 @@ impl MenuController {
             0,
             s.mirror_main,
         ));
-        let counts = (0..=4)
+        let counts = (0..=crate::settings::MAX_VIRTUAL as isize)
             .map(|n| {
                 let t = match n {
                     0 => "None".to_string(),
@@ -209,13 +209,13 @@ impl MenuController {
                     &t,
                     Some(sel!(setVirtualCount:)),
                     n,
-                    s.virtual_displays == n as u32,
+                    s.slots().len() == n as usize,
                 )
             })
             .collect();
         self.submenu(
             menu,
-            &format!("Virtual Displays: {}", s.virtual_displays),
+            &format!("Virtual Displays: {}", s.slots().len()),
             counts,
         );
         let res = Resolution::PRESETS

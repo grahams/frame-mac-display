@@ -25,13 +25,17 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_W_M: f32 = 0.30;
-const BAR_PX: (u32, u32) = (600, 72);
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ arrange ]
+const BAR_PX: (u32, u32) = (808, 72);
+const BAR_W_M: f32 = 0.40;
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ arrange ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
-const ZONE_GRIP: (f32, f32) = (188.0, 500.0);
-const ZONE_ARRANGE: (f32, f32) = (512.0, 592.0);
+const ZONE_GRIP: (f32, f32) = (188.0, 520.0);
+const ZONE_ARRANGE: (f32, f32) = (532.0, 616.0);
+const ZONE_ADD: (f32, f32) = (624.0, 708.0);
+const ZONE_REMOVE: (f32, f32) = (716.0, 800.0);
+/// Tap × twice within this time to remove a display.
+const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 const SIZE_STEP: f32 = 1.15;
 
 enum NetEvent {
@@ -242,6 +246,8 @@ async fn session(
 
 struct Drag {
     device: u32,
+    /// The screen's rotation in the controller's frame: turning your wrist turns the screen.
+    rot: layout::Mat3,
     /// Screen centre in the controller's frame.
     offset: [f32; 3],
 }
@@ -261,26 +267,36 @@ struct Screen {
     last_key_req: Instant,
     drag: Option<Drag>,
     pointer: (f32, f32),
+    /// × was tapped once: a second tap before this time removes the display.
+    remove_armed: Option<Instant>,
+    last_bar_upload: Instant,
 }
 
-/// The bar under each screen, in the app's neobrutalist style (same palette as the icon):
-/// chunky chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ arrange ]
-fn bar_image() -> Vec<u8> {
+/// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
+/// chunky soft-coloured chips with thick black outlines and hard shadows.
+///   [ − ][ + ]  ═══ grip ═══  [ arrange ][ add ][ × ]
+/// `removable`: draw ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
+fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
-    const YELLOW: [f32; 3] = [255.0, 214.0, 10.0];
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
-    const CYAN: [f32; 3] = [56.0, 200.0, 255.0];
+    const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
+    const SKY: [f32; 3] = [159.0, 216.0, 255.0];
+    const MINT: [f32; 3] = [158.0, 230.0, 196.0];
+    const PINK: [f32; 3] = [255.0, 179.0, 209.0];
+    const CORAL: [f32; 3] = [255.0, 128.0, 128.0];
     let shadow = 6.0;
     let border = 4.5;
     let (top, bottom) = (2.0, BAR_PX.1 as f32 - shadow - 2.0);
-    let chips = [
+    let mut chips = vec![
         (ZONE_MINUS, WHITE, 14.0),
         (ZONE_PLUS, WHITE, 14.0),
-        (ZONE_GRIP, YELLOW, 32.0),
-        (ZONE_ARRANGE, CYAN, 14.0),
+        (ZONE_GRIP, LAVENDER, 32.0),
+        (ZONE_ARRANGE, SKY, 14.0),
+        (ZONE_ADD, MINT, 14.0),
     ];
-    // signed distance to a rounded rectangle
+    if removable {
+        chips.push((ZONE_REMOVE, if armed { CORAL } else { PINK }, 14.0));
+    }
     let rrect = |px: f32, py: f32, (x0, x1): (f32, f32), r: f32| {
         let (cx, cy, hx, hy) = (
             (x0 + x1) / 2.0,
@@ -294,25 +310,56 @@ fn bar_image() -> Vec<u8> {
     let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
     let cy = (top + bottom) / 2.0;
     let mid = |(x0, x1): (f32, f32)| (x0 + x1) / 2.0;
-    // glyphs, as unions of boxes: (centre x, centre y, half w, half h)
-    let mut glyph: Vec<(f32, f32, f32, f32)> = vec![
-        (mid(ZONE_MINUS), cy, 15.0, 4.0),
-        (mid(ZONE_PLUS), cy, 15.0, 4.0),
-        (mid(ZONE_PLUS), cy, 4.0, 15.0),
-    ];
+    // Glyphs as thick line segments: (x0, y0, x1, y1, half thickness).
+    let mut segs: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
+    let mut line = |x0: f32, y0: f32, x1: f32, y1: f32, r: f32| segs.push((x0, y0, x1, y1, r));
+    let (m, pl) = (mid(ZONE_MINUS), mid(ZONE_PLUS));
+    line(m - 13.0, cy, m + 13.0, cy, 4.0);
+    line(pl - 13.0, cy, pl + 13.0, cy, 4.0);
+    line(pl, cy - 13.0, pl, cy + 13.0, 4.0);
     for i in 0..3 {
-        glyph.push((mid(ZONE_GRIP) + (i as f32 - 1.0) * 16.0, cy, 3.0, 12.0));
+        let x = mid(ZONE_GRIP) + (i as f32 - 1.0) * 16.0;
+        line(x, cy - 10.0, x, cy + 10.0, 3.0);
     }
-    // arrange: three little screens side by side
+    // arrange: three little screens in a row
     for i in 0..3 {
-        let h = if i == 1 { 10.0 } else { 8.0 };
-        glyph.push((mid(ZONE_ARRANGE) + (i as f32 - 1.0) * 17.0, cy, 6.5, h));
+        let x = mid(ZONE_ARRANGE) + (i as f32 - 1.0) * 17.0;
+        let h = if i == 1 { 7.0 } else { 5.0 };
+        line(x, cy - h, x, cy + h, 6.0);
     }
+    // add: a screen outline with a plus beside it
+    let (ax, s) = (mid(ZONE_ADD) - 7.0, 3.0);
+    for (x0, y0, x1, y1) in [
+        (-14.0, -10.0, 14.0, -10.0),
+        (14.0, -10.0, 14.0, 10.0),
+        (14.0, 10.0, -14.0, 10.0),
+        (-14.0, 10.0, -14.0, -10.0),
+    ] {
+        line(ax + x0, cy + y0, ax + x1, cy + y1, s);
+    }
+    let (px_, py_) = (mid(ZONE_ADD) + 18.0, cy + 10.0);
+    line(px_ - 8.0, py_, px_ + 8.0, py_, 3.0);
+    line(px_, py_ - 8.0, px_, py_ + 8.0, 3.0);
+    if removable {
+        let x = mid(ZONE_REMOVE);
+        if armed {
+            line(x - 13.0, cy, x - 4.0, cy + 10.0, 4.0); // check: tap again to confirm
+            line(x - 4.0, cy + 10.0, x + 14.0, cy - 11.0, 4.0);
+        } else {
+            line(x - 11.0, cy - 11.0, x + 11.0, cy + 11.0, 4.0);
+            line(x - 11.0, cy + 11.0, x + 11.0, cy - 11.0, 4.0);
+        }
+    }
+    let seg_d = |px: f32, py: f32, (x0, y0, x1, y1, r): (f32, f32, f32, f32, f32)| {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let t = (((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+        (px - x0 - dx * t).hypot(py - y0 - dy * t) - r
+    };
     let mut img = vec![0u8; (BAR_PX.0 * BAR_PX.1 * 4) as usize];
     for y in 0..BAR_PX.1 {
         for x in 0..BAR_PX.0 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            // composite back to front: shadows, then each chip (outline, fill), then glyphs
+            // back to front: shadows, then each chip (outline, fill), then glyphs
             let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
             let mut over = |col: [f32; 3], k: f32| {
                 let na = k + a * (1.0 - k);
@@ -331,9 +378,8 @@ fn bar_image() -> Vec<u8> {
                 over(INK, cov(d));
                 over(fill, cov(d + border));
             }
-            for &(gx, gy, hw, hh) in &glyph {
-                let (qx, qy) = ((px - gx).abs() - hw, (py - gy).abs() - hh);
-                over(INK, cov(qx.max(qy)));
+            for &g in &segs {
+                over(INK, cov(seg_d(px, py, g)));
             }
             let o = ((y * BAR_PX.0 + x) * 4) as usize;
             img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
@@ -352,6 +398,10 @@ enum Action {
     Dropped,
     /// The arrange button: put every screen in a tidy row.
     Arrange,
+    /// The add button: ask the Mac for another display (placed beside this one).
+    AddDisplay,
+    /// × confirmed: ask the Mac to remove this display.
+    RemoveDisplay,
 }
 
 impl Screen {
@@ -367,7 +417,12 @@ impl Screen {
         )?;
         vr.set_width(bar, BAR_W_M)?;
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
-        vr.set_raw_once(bar, &mut bar_image(), BAR_PX.0, BAR_PX.1)?;
+        vr.set_raw_once(
+            bar,
+            &mut bar_image(info.kind == proto::DisplayKind::Virtual, false),
+            BAR_PX.0,
+            BAR_PX.1,
+        )?;
         let s = Screen {
             info,
             key,
@@ -383,6 +438,8 @@ impl Screen {
             last_key_req: Instant::now() - Duration::from_secs(1),
             drag: None,
             pointer: (0.5, 0.5),
+            remove_armed: None,
+            last_bar_upload: Instant::now(),
         };
         s.apply_placement(vr)?;
         vr.show(overlay)?;
@@ -523,6 +580,7 @@ impl Screen {
                 });
             }
         }
+        let removable = self.info.kind == proto::DisplayKind::Virtual;
         while let Some(ev) = vr.poll_overlay_event(self.bar) {
             let t = ev.eventType;
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
@@ -538,10 +596,21 @@ impl Screen {
                     let _ = self.apply_placement(vr);
                     action = action.max(Action::Changed);
                 } else if within(ZONE_ARRANGE) {
-                    action = Action::Arrange;
-                } else {
+                    action = action.max(Action::Arrange);
+                } else if within(ZONE_ADD) {
+                    action = action.max(Action::AddDisplay);
+                } else if removable && within(ZONE_REMOVE) {
+                    if self.remove_armed.is_some_and(|t| t > Instant::now()) {
+                        action = action.max(Action::RemoveDisplay);
+                        self.remove_armed = None;
+                    } else {
+                        self.remove_armed = Some(Instant::now() + REMOVE_CONFIRM);
+                        self.upload_bar(vr);
+                    }
+                } else if within(ZONE_GRIP) {
                     let dev = ev.trackedDeviceIndex;
                     if let Some(c) = vr.device_pose(dev) {
+                        let rc = layout::rotation_of(&c);
                         let c = c.m;
                         let rel = [
                             self.place.pos[0] - c[0][3],
@@ -550,8 +619,10 @@ impl Screen {
                         ];
                         // Rᵀ · rel: the screen centre in the controller's own frame.
                         let offset = [0, 1, 2].map(|i| (0..3).map(|r| c[r][i] * rel[r]).sum());
+                        let rot = layout::mat_mul(&layout::transpose(&rc), &self.place.rotation());
                         self.drag = Some(Drag {
                             device: dev,
+                            rot,
                             offset,
                         });
                     }
@@ -569,18 +640,40 @@ impl Screen {
                 action = action.max(Action::Changed);
             }
         }
+        // The × confirmation ran out: back to the plain bar.
+        if self.remove_armed.is_some_and(|t| t <= Instant::now()) {
+            self.remove_armed = None;
+            self.upload_bar(vr);
+        }
         if let Some(d) = &self.drag
-            && let Some(c) = vr.device_pose(d.device)
+            && let Some(cp) = vr.device_pose(d.device)
         {
-            let c = c.m;
+            // Carry the screen like it is held: position and rotation follow the controller
+            // (yaw and tilt; roll is dropped so the screen stays level).
+            let r = layout::mat_mul(&layout::rotation_of(&cp), &d.rot);
+            let c = cp.m;
             self.place.pos =
                 [0, 1, 2].map(|r| c[r][3] + (0..3).map(|i| c[r][i] * d.offset[i]).sum::<f32>());
-            if let Some(hmd) = vr.hmd_pose() {
-                self.place.face([hmd.m[0][3], hmd.m[1][3], hmd.m[2][3]]);
-            }
+            self.place.set_rotation(&r);
             let _ = self.apply_placement(vr);
         }
         action
+    }
+
+    /// Redraw the bar (× armed or not). Raw uploads are costly for the compositor, so they
+    /// only happen on a tap, at most a few times a second.
+    fn upload_bar(&mut self, vr: &Vr) {
+        if self.last_bar_upload.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        let removable = self.info.kind == proto::DisplayKind::Virtual;
+        let _ = vr.set_raw_once(
+            self.bar,
+            &mut bar_image(removable, self.remove_armed.is_some()),
+            BAR_PX.0,
+            BAR_PX.1,
+        );
+        self.last_bar_upload = Instant::now();
     }
 
     fn destroy(self, vr: &Vr, gpu: &Gpu) {
@@ -606,6 +699,8 @@ fn show(
     let mut layouts = Layouts::load();
     let mut host = String::from("Mac");
     let mut screens: Vec<Screen> = Vec::new();
+    // Where the last "add display" was pressed, to put the new screen beside it.
+    let mut add_anchor: Option<Placement> = None;
     let start = Instant::now();
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
@@ -636,15 +731,29 @@ fn show(
                         let widths: Vec<f32> = list.iter().map(|_| width_m).collect();
                         let defaults =
                             layout::default_placements(vr.hmd_pose().as_ref(), &widths, dist);
+                        let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
                         for (d, def) in list.into_iter().zip(defaults) {
                             let key = Layouts::key(&host, &d.name);
-                            let place = layouts.screens.get(&key).copied().unwrap_or(def);
+                            let place = match (layouts.screens.get(&key), add_anchor) {
+                                (Some(p), _) => *p,
+                                // A display just added from the headset: beside the screen
+                                // whose add button was pressed.
+                                (None, Some(a)) => {
+                                    let p = a.beside(eye, width_m);
+                                    add_anchor = Some(p);
+                                    layouts.screens.insert(key.clone(), p);
+                                    dirty_since.get_or_insert(Instant::now());
+                                    p
+                                }
+                                (None, None) => def,
+                            };
                             info!(
                                 "screen {:?}: {}x{} at {:?}",
                                 d.name, d.width, d.height, place.pos
                             );
                             screens.push(Screen::new(&vr, &gpu, d, key, place)?);
                         }
+                        add_anchor = None;
                     }
                     NetEvent::Frame(f) => {
                         if let Some(s) = screens.iter_mut().find(|s| s.info.id == f.hdr.display)
@@ -689,6 +798,17 @@ fn show(
                     let _ = screens[i].apply_placement(&vr);
                 }
                 arrange |= action == Action::Arrange;
+                if action == Action::AddDisplay {
+                    info!("adding a display beside {:?}", screens[i].info.name);
+                    add_anchor = Some(screens[i].place);
+                    let _ = ctl.send(ClientMsg::AddDisplay);
+                }
+                if action == Action::RemoveDisplay {
+                    info!("removing {:?}", screens[i].info.name);
+                    let _ = ctl.send(ClientMsg::RemoveDisplay {
+                        display: screens[i].info.id,
+                    });
+                }
                 if action != Action::None {
                     layouts
                         .screens
@@ -764,7 +884,7 @@ fn save_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
 mod tests {
     #[test]
     fn bar_image_is_opaque_in_the_middle() {
-        let img = super::bar_image();
+        let img = super::bar_image(true, std::env::var_os("BAR_ARMED").is_some());
         let (w, h) = super::BAR_PX;
         let mid = (((h / 2) * w + w / 4) * 4) as usize;
         assert_eq!(img[mid + 3], 255);
