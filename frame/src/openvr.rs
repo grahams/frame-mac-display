@@ -202,6 +202,17 @@ impl Vr {
         call!(self.overlay, DestroyOverlay(h));
     }
 
+    /// Show only part of the overlay's image (u, v in 0..1): picks a cell of a sprite sheet.
+    pub fn set_texture_bounds(&self, h: OverlayHandle, u0: f32, v0: f32, u1: f32, v1: f32) {
+        let mut b = VRTextureBounds_t {
+            uMin: u0,
+            vMin: v0,
+            uMax: u1,
+            vMax: v1,
+        };
+        call!(self.overlay, SetOverlayTextureBounds(h, &mut b));
+    }
+
     pub fn set_alpha(&self, h: OverlayHandle, alpha: f32) {
         call!(self.overlay, SetOverlayAlpha(h, alpha));
     }

@@ -1,6 +1,8 @@
 //! frame-display: the Steam Frame side of Frame Mac Display.
 
 #[cfg(target_os = "linux")]
+mod art;
+#[cfg(target_os = "linux")]
 mod client;
 #[cfg(target_os = "linux")]
 mod codec;

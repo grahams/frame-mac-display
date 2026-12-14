@@ -50,10 +50,6 @@ pub fn rotation_of(m: &HmdMatrix34_t) -> Mat3 {
     [0, 1, 2].map(|r| [0, 1, 2].map(|c| m.m[r][c]))
 }
 
-fn wrap(a: f32) -> f32 {
-    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
-}
-
 impl Placement {
     pub fn new(pos: [f32; 3], width_m: f32) -> Self {
         Placement {
@@ -87,7 +83,8 @@ impl Placement {
         }
     }
 
-    fn pose(&self, local: [f32; 3]) -> HmdMatrix34_t {
+    /// A point on (or in front of) the screen, in the screen's own frame, as a pose.
+    pub fn pose(&self, local: [f32; 3]) -> HmdMatrix34_t {
         let r = self.rotation();
         let t = [0, 1, 2].map(|i| self.pos[i] + (0..3).map(|k| r[i][k] * local[k]).sum::<f32>());
         HmdMatrix34_t {
@@ -139,20 +136,6 @@ impl Placement {
             self.yaw = dx.atan2(dz);
         }
         self.pitch = 0.0;
-    }
-
-    /// Nearly facing the viewer → exactly facing; nearly upright → exactly upright.
-    pub fn square_up(&mut self, eye: [f32; 3]) {
-        let (dx, dz) = (eye[0] - self.pos[0], eye[2] - self.pos[2]);
-        if dx.hypot(dz) > 0.05 {
-            let facing = dx.atan2(dz);
-            if wrap(self.yaw - facing).abs() < 10f32.to_radians() {
-                self.yaw = facing;
-            }
-        }
-        if self.pitch.abs() < 6f32.to_radians() {
-            self.pitch = 0.0;
-        }
     }
 
     /// The next spot to the viewer's right of this screen, at the same distance and height,
@@ -229,68 +212,80 @@ pub fn arrange_row(
         .collect()
 }
 
-/// Live snapping while a screen is dragged, so screens line up exactly:
-/// - depth: the same distance from you as a neighbour (within 10 cm), else 5 cm steps;
-/// - height: centre, top or bottom level with a neighbour (within 6 cm), else 5 cm steps;
-/// - side by side: an edge next to a neighbour's edge (within 8 cm), 3 cm apart, on the
-///   same curve around you;
-/// - facing you when nearly facing you, upright when nearly upright.
-///
-/// `raw` is where the controller puts the screen; the result is where it is shown.
-pub fn snap_live(raw: &Placement, others: &[Placement], eye: [f32; 3]) -> Placement {
-    const GRID: f32 = 0.05;
+/// Snap a dragged screen into line with a screen it is touching: side by side (edges 3 cm
+/// apart on the same curve, same depth, centres, tops or bottoms level) or stacked above /
+/// below (same depth, centres or side edges lined up). Only when an edge is within 6 cm of
+/// meeting a neighbour's; otherwise None and the screen stays exactly where it is held.
+pub fn align_to_neighbors(
+    raw: &Placement,
+    others: &[Placement],
+    eye: [f32; 3],
+) -> Option<Placement> {
     const GAP: f32 = 0.03;
-    let mut p = *raw;
-    let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
-    let mut d = dx.hypot(dz);
-    if d < 0.2 {
-        return p; // right at your head: leave it alone
-    }
-    let mut a = dx.atan2(dz);
-    let dist_of = |q: &Placement| (q.pos[0] - eye[0]).hypot(q.pos[2] - eye[2]);
-    let nearest = |cands: &mut dyn Iterator<Item = f32>, v: f32, within: f32| {
-        cands
-            .filter(|c| (c - v).abs() < within)
-            .min_by(|x, y| (x - v).abs().total_cmp(&(y - v).abs()))
-    };
-
-    // depth
-    d = nearest(&mut others.iter().map(dist_of), d, 0.10)
-        .unwrap_or_else(|| (d / GRID).round() * GRID);
-
-    // height: my centre such that centres, tops or bottoms line up
-    let h = p.height_m();
-    let y = p.pos[1];
-    let cands = others.iter().flat_map(|o| {
-        let oh = o.height_m();
-        [
-            o.pos[1],
-            o.pos[1] + oh / 2.0 - h / 2.0,
-            o.pos[1] - oh / 2.0 + h / 2.0,
-        ]
-    });
-    p.pos[1] = nearest(&mut cands.collect::<Vec<_>>().into_iter(), y, 0.06)
-        .unwrap_or_else(|| eye[1] + ((y - eye[1]) / GRID).round() * GRID);
-
-    // side by side: angles (around you, at my distance) where my edge meets a neighbour's
-    let side = others.iter().flat_map(|o| {
-        let ob = (o.pos[0] - eye[0]).atan2(o.pos[2] - eye[2]);
-        let off = (o.width_m / 2.0 + GAP + p.width_m / 2.0) / d;
-        [ob + off, ob - off]
-    });
+    const TOUCH: f32 = 0.06;
     let wrap = |x: f32| {
         (x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
     };
-    if let Some(t) = side.min_by(|x, y| wrap(x - a).abs().total_cmp(&wrap(y - a).abs()))
-        && wrap(t - a).abs() * d < 0.08
-    {
-        a = t;
+    let polar = |p: &Placement| {
+        let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
+        (dx.atan2(dz), dx.hypot(dz).max(0.2))
+    };
+    let closest = |cands: &[f32], v: f32| {
+        cands
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+            .unwrap()
+    };
+    let (a, d) = polar(raw);
+    let h = raw.height_m();
+    let mut best: Option<(f32, Placement)> = None;
+    let mut consider = |err: f32, angle: f32, dist: f32, y: f32, o: &Placement| {
+        if err < TOUCH && best.as_ref().is_none_or(|b| err < b.0) {
+            let mut p = *raw;
+            p.pos = [eye[0] + angle.sin() * dist, y, eye[2] + angle.cos() * dist];
+            p.face(eye);
+            p.pitch = o.pitch;
+            best = Some((err, p));
+        }
+    };
+    for o in others {
+        let (ob, od) = polar(o);
+        if (d - od).abs() > 0.3 {
+            continue; // much nearer or farther: not touching
+        }
+        let oh = o.height_m();
+        // side by side
+        let v_overlap = raw.pos[1] - h / 2.0 < o.pos[1] + oh / 2.0
+            && raw.pos[1] + h / 2.0 > o.pos[1] - oh / 2.0;
+        if v_overlap {
+            for sgn in [1.0, -1.0] {
+                let t = ob + sgn * (o.width_m / 2.0 + GAP + raw.width_m / 2.0) / od;
+                let err = wrap(t - a).abs() * od;
+                let y = closest(
+                    &[
+                        o.pos[1],
+                        o.pos[1] + oh / 2.0 - h / 2.0,
+                        o.pos[1] - oh / 2.0 + h / 2.0,
+                    ],
+                    raw.pos[1],
+                );
+                consider(err, t, od, y, o);
+            }
+        }
+        // stacked
+        let h_overlap = wrap(a - ob).abs() * od < (o.width_m + raw.width_m) / 2.0;
+        if h_overlap {
+            for sgn in [1.0, -1.0] {
+                let y = o.pos[1] + sgn * (oh / 2.0 + GAP + h / 2.0);
+                let err = (raw.pos[1] - y).abs();
+                let side = (o.width_m - raw.width_m) / 2.0 / od;
+                let t = closest(&[ob, ob + side, ob - side], a);
+                consider(err, t, od, y, o);
+            }
+        }
     }
-
-    p.pos[0] = eye[0] + a.sin() * d;
-    p.pos[2] = eye[2] + a.cos() * d;
-    p.square_up(eye);
-    p
+    best.map(|b| b.1)
 }
 
 /// Default arrangement: a gentle arc around the viewer, the first screen straight ahead and the
@@ -354,6 +349,12 @@ pub struct Layouts {
     /// How solid the screens are: 1 = opaque; lower lets the room show through.
     #[serde(default = "opaque")]
     pub opacity: f32,
+    /// All screens tucked away (hold-and-drag the ghost button); `stash` is where their
+    /// restore icon was left.
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub stash: Option<[f32; 3]>,
 }
 
 fn opaque() -> f32 {
@@ -375,6 +376,8 @@ impl Default for Layouts {
             last_host: None,
             space: "room".into(),
             opacity: 1.0,
+            hidden: false,
+            stash: None,
         }
     }
 }
@@ -452,39 +455,36 @@ mod tests {
     }
 
     #[test]
-    fn snap_live_lines_screens_up() {
+    fn aligns_only_when_touching() {
         let eye = [0.0, 1.4, 0.0];
         let mut a = Placement::new([0.0, 1.3, -1.2], 1.0);
         a.aspect = 16.0 / 9.0;
         a.face(eye);
-        // a second screen dropped roughly to the right, a bit off in depth, height and gap
-        // near where it would sit edge to edge (5 cm along the curve off), 5 cm deeper, 3 cm higher
-        let t = std::f32::consts::PI - (0.5 + 0.03 + 0.5) / 1.2 + 0.05 / 1.2;
-        let mut raw = Placement::new([t.sin() * 1.25, 1.33, t.cos() * 1.25], 1.0);
-        raw.aspect = 16.0 / 9.0;
-        raw.face(eye);
-        raw.yaw += 0.05;
-        let p = snap_live(&raw, &[a], eye);
-        let dist = |q: &Placement| q.pos[0].hypot(q.pos[2]);
-        assert!((dist(&p) - 1.2).abs() < 1e-4, "same depth: {}", dist(&p));
-        assert!((p.pos[1] - 1.3).abs() < 1e-5, "same height");
-        // edge to edge: angle between centres = (half widths + gap) / distance
-        let ang = |q: &Placement| q.pos[0].atan2(q.pos[2]);
-        let want = (0.5 + 0.03 + 0.5) / 1.2;
-        assert!(((ang(&a) - ang(&p)).abs() - want).abs() < 1e-4);
-        // squared up to face you
-        let mut f = p;
-        f.face(eye);
-        assert!((p.yaw - f.yaw).abs() < 1e-5);
-
-        // far from anything: plain 5 cm grid
-        let lone = snap_live(&Placement::new([3.0, 2.12, 0.0], 1.0), &[a], eye);
-        assert!(((lone.pos[1] - 1.4) / 0.05 - ((lone.pos[1] - 1.4) / 0.05).round()).abs() < 1e-3);
-        assert!(
-            ((lone.pos[0].hypot(lone.pos[2]) / 0.05) % 1.0)
-                .min(1.0 - (lone.pos[0].hypot(lone.pos[2]) / 0.05) % 1.0)
-                < 1e-3
-        );
+        let at = |ang: f32, dist: f32, y: f32| {
+            let mut p = Placement::new([ang.sin() * dist, y, ang.cos() * dist], 1.0);
+            p.aspect = 16.0 / 9.0;
+            p.face(eye);
+            p.yaw += 0.04;
+            p
+        };
+        let edge = std::f32::consts::PI - (0.5 + 0.03 + 0.5) / 1.2;
+        // nearly touching on the right, a bit deeper and higher: lines up exactly
+        let p =
+            align_to_neighbors(&at(edge + 0.03 / 1.2, 1.28, 1.33), &[a], eye).expect("touching");
+        assert!((p.pos[0].hypot(p.pos[2]) - 1.2).abs() < 1e-4);
+        assert!((p.pos[1] - 1.3).abs() < 1e-5);
+        assert!((p.pos[0].atan2(p.pos[2]) - edge).abs() < 1e-4);
+        // 20 cm away: left alone
+        assert!(align_to_neighbors(&at(edge + 0.2 / 1.2, 1.2, 1.3), &[a], eye).is_none());
+        // just above it: stacks with centres lined up
+        let above = align_to_neighbors(
+            &at(std::f32::consts::PI + 0.02, 1.25, 1.3 + 0.5625 + 0.06),
+            &[a],
+            eye,
+        )
+        .expect("stacked");
+        assert!((above.pos[1] - (1.3 + 0.5625 + 0.03)).abs() < 1e-4);
+        assert!((above.pos[0].atan2(above.pos[2]).abs() - std::f32::consts::PI).abs() < 1e-4);
     }
 
     #[test]
@@ -504,22 +504,6 @@ mod tests {
             serde_json::from_str(r#"{"pos":[0,1,2],"yaw":0.5,"width_m":1.0,"curvature":0.0}"#)
                 .unwrap();
         assert_eq!(old.pitch, 0.0);
-    }
-
-    #[test]
-    fn square_up_snaps_small_angles_only() {
-        let eye = [0.0, 1.4, 0.0];
-        let mut p = Placement::new([0.0, 1.4, -1.0], 1.0);
-        p.face(eye);
-        let facing = p.yaw;
-        p.yaw += 0.1;
-        p.pitch = 0.05;
-        p.square_up(eye);
-        assert!((p.yaw - facing).abs() < 1e-6 && p.pitch == 0.0);
-        p.yaw += 0.5;
-        p.pitch = 0.4;
-        p.square_up(eye);
-        assert!((p.yaw - facing - 0.5).abs() < 1e-6 && p.pitch == 0.4);
     }
 
     #[test]

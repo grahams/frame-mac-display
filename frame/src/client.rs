@@ -37,7 +37,16 @@ const ZONE_ROTATE: (f32, f32) = (716.0, 800.0);
 const ZONE_ADD: (f32, f32) = (808.0, 892.0);
 const ZONE_REMOVE: (f32, f32) = (900.0, 984.0);
 /// Screen opacity steps for the ghost button (1 = solid).
-const OPACITY_STEPS: [f32; 3] = [1.0, 0.7, 0.45];
+const OPACITY_STEPS: [f32; 5] = [1.0, 0.7, 0.45, 0.25, 0.12];
+/// Size readout: shown this long after the last resize.
+const SIZE_SHOWN_FOR: Duration = Duration::from_millis(1500);
+const SIZE_CELL_W_M: f32 = 0.05;
+/// Restore icon left behind when all screens are tucked away.
+const STASH_W_M: f32 = 0.09;
+/// Hold the ghost button this long (or drag it) to tuck all screens away.
+const GHOST_HOLD: Duration = Duration::from_millis(450);
+/// A dragged screen lines up with a screen it touches once held still this long.
+const ALIGN_AFTER: Duration = Duration::from_millis(350);
 /// The bar shows while you point at its screen, and hides this long after.
 const BAR_LINGER: Duration = Duration::from_millis(2500);
 /// Tap × twice within this time to remove a display.
@@ -256,6 +265,11 @@ struct Drag {
     rot: layout::Mat3,
     /// Screen centre in the controller's frame.
     offset: [f32; 3],
+    /// Where the screen was when it last moved noticeably, and since when it has been still.
+    anchor: [f32; 3],
+    still_since: Instant,
+    /// Lined up with a neighbour (it stays put until pulled away).
+    aligned: Option<Placement>,
 }
 
 struct Screen {
@@ -284,6 +298,13 @@ struct Screen {
     /// When the laser was last on this screen or its bar (the bar hides a while after).
     last_hover: Instant,
     bar_shown: bool,
+    /// Size readout (diagonal in inches): four cells of the digit sheet, shown while resizing.
+    /// Created on the first resize, so connecting doesn't upload them for every screen.
+    size_cells: Option<[OverlayHandle; 4]>,
+    last_resize: Option<Instant>,
+    size_digits: Option<[u32; 4]>,
+    /// The controller holding this screen's ghost button.
+    ghost_device: Option<u32>,
 }
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
@@ -594,8 +615,10 @@ enum Action {
     RemoveDisplay,
     /// Rotate: portrait ↔ landscape.
     Rotate,
-    /// Ghost: step every screen's see-through level.
-    Ghost,
+    /// Ghost button pressed: a tap steps how see-through the screens are; holding or
+    /// dragging it tucks every screen away behind a restore icon.
+    GhostPress,
+    GhostRelease,
 }
 
 impl Screen {
@@ -657,6 +680,10 @@ impl Screen {
             badge_shown: false,
             last_hover: Instant::now(), // show the bar briefly when the screen appears
             bar_shown: true,
+            size_cells: None,
+            last_resize: None,
+            size_digits: None,
+            ghost_device: None,
         };
         s.apply_placement(vr)?;
         vr.show(overlay)?;
@@ -678,12 +705,17 @@ impl Screen {
     }
 
     /// Show the bar while it is in use or recently pointed at; hide it otherwise.
-    fn update_bar(&mut self, vr: &Vr, busy: bool) {
-        let on = busy
-            || self.drag.is_some()
-            || self.group_device.is_some()
-            || self.remove_armed.is_some()
-            || self.last_hover.elapsed() < BAR_LINGER;
+    fn update_bar(&mut self, vr: &Vr, busy: bool, hidden: bool) {
+        // while tucked away, only a bar whose ghost button is still held stays (so its
+        // button-up arrives)
+        let on = if hidden {
+            self.ghost_device.is_some()
+        } else {
+            busy || self.drag.is_some()
+                || self.group_device.is_some()
+                || self.remove_armed.is_some()
+                || self.last_hover.elapsed() < BAR_LINGER
+        };
         if on != self.bar_shown {
             if on {
                 let _ = vr.show(self.bar);
@@ -691,6 +723,99 @@ impl Screen {
                 vr.hide(self.bar);
             }
             self.bar_shown = on;
+        }
+    }
+
+    /// The size readout: the diagonal in inches, in the middle of the screen, while resizing.
+    fn update_size(&mut self, vr: &Vr, hidden: bool) {
+        let on = !hidden
+            && self
+                .last_resize
+                .is_some_and(|t| t.elapsed() < SIZE_SHOWN_FOR);
+        if on && self.size_cells.is_none() {
+            match self.make_size_cells(vr) {
+                Ok(c) => self.size_cells = Some(c),
+                Err(e) => {
+                    warn!("size readout: {e:#}");
+                    self.last_resize = None;
+                    return;
+                }
+            }
+        }
+        let Some(cells) = self.size_cells else { return };
+        let digits = on.then(|| {
+            let inches = (self.place.width_m.hypot(self.height_m()) / 0.0254).round() as u32;
+            let (h, t, o) = (inches / 100 % 10, inches / 10 % 10, inches % 10);
+            [
+                if h == 0 { crate::art::CELL_BLANK } else { h },
+                t,
+                o,
+                crate::art::CELL_INCH,
+            ]
+        });
+        if digits == self.size_digits {
+            if on {
+                self.place_size(vr);
+            }
+            return;
+        }
+        match digits {
+            Some(d) => {
+                let n = crate::art::CELLS as f32;
+                for (k, &cell) in cells.iter().enumerate() {
+                    vr.set_texture_bounds(cell, d[k] as f32 / n, 0.0, (d[k] + 1) as f32 / n, 1.0);
+                    let _ = vr.show(cell);
+                }
+                if d[0] == crate::art::CELL_BLANK {
+                    vr.hide(cells[0]);
+                }
+            }
+            None => {
+                for &cell in &cells {
+                    vr.hide(cell);
+                }
+            }
+        }
+        self.size_digits = digits;
+        if on {
+            self.place_size(vr);
+        }
+    }
+
+    fn make_size_cells(&self, vr: &Vr) -> Result<[OverlayHandle; 4]> {
+        let mut cells = [0; 4];
+        let mut sheet = crate::art::digit_sheet();
+        for (k, cell) in cells.iter_mut().enumerate() {
+            *cell = vr.create_overlay(
+                &format!("frame-mac-display.size{k}.{}", self.info.id),
+                &format!("{} size", self.info.name),
+            )?;
+            vr.set_width(*cell, SIZE_CELL_W_M)?;
+            // uploaded once; the readout switches cells with texture bounds
+            vr.set_raw_once(
+                *cell,
+                &mut sheet,
+                crate::art::CELL.0 * crate::art::CELLS,
+                crate::art::CELL.1,
+            )?;
+        }
+        Ok(cells)
+    }
+
+    fn place_size(&self, vr: &Vr) {
+        let Some(cells) = self.size_cells else { return };
+        for (k, &cell) in cells.iter().enumerate() {
+            let x = (k as f32 - 1.5) * SIZE_CELL_W_M * 1.02;
+            let _ = vr.set_transform(cell, &self.place.pose([x, 0.0, 0.035]));
+        }
+    }
+
+    /// Tuck the screen away (or bring it back).
+    fn set_hidden(&mut self, vr: &Vr, hidden: bool) {
+        if hidden {
+            vr.hide(self.overlay);
+        } else {
+            let _ = vr.show(self.overlay);
         }
     }
 
@@ -842,13 +967,15 @@ impl Screen {
                         1.0 / SIZE_STEP
                     };
                     self.place.width_m = (self.place.width_m * k).clamp(0.3, 4.0);
+                    self.last_resize = Some(Instant::now());
                     let _ = self.apply_placement(vr);
                     action = action.max(Action::Changed);
                 } else if within(ZONE_ALL) {
                     self.group_device = Some(ev.trackedDeviceIndex);
                     action = action.max(Action::GroupGrab);
                 } else if within(ZONE_GHOST) {
-                    action = action.max(Action::Ghost);
+                    self.ghost_device = Some(ev.trackedDeviceIndex);
+                    action = action.max(Action::GhostPress);
                 } else if removable && within(ZONE_ROTATE) {
                     action = action.max(Action::Rotate);
                 } else if within(ZONE_ADD) {
@@ -878,6 +1005,9 @@ impl Screen {
                             device: dev,
                             rot,
                             offset,
+                            anchor: self.place.pos,
+                            still_since: Instant::now(),
+                            aligned: None,
                         });
                     }
                 }
@@ -890,10 +1020,17 @@ impl Screen {
             {
                 self.group_device = None;
                 action = action.max(Action::GroupRelease);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                && self.ghost_device.take().is_some()
+            {
+                action = action.max(Action::GhostRelease);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
                 self.place.width_m = (self.place.width_m * (1.0 + s.ydelta * 0.04)).clamp(0.3, 4.0);
+                if s.ydelta != 0.0 {
+                    self.last_resize = Some(Instant::now());
+                }
                 self.place.curvature = (self.place.curvature + s.xdelta * 0.01).clamp(0.0, 0.5);
                 let _ = self.apply_placement(vr);
                 action = action.max(Action::Changed);
@@ -914,7 +1051,7 @@ impl Screen {
             self.place.pos =
                 [0, 1, 2].map(|r| c[r][3] + (0..3).map(|i| c[r][i] * d.offset[i]).sum::<f32>());
             self.place.set_rotation(&r);
-            // shown after snapping to the other screens (see snap_live in the main loop)
+            // shown after lining up with neighbours (see align_to_neighbors in the main loop)
         }
         action
     }
@@ -939,8 +1076,28 @@ impl Screen {
         vr.destroy_overlay(self.overlay);
         vr.destroy_overlay(self.bar);
         vr.destroy_overlay(self.badge);
+        for c in self.size_cells.into_iter().flatten() {
+            vr.destroy_overlay(c);
+        }
         self.conv.destroy(gpu);
     }
+}
+
+struct GhostHold {
+    device: u32,
+    t0: Instant,
+    /// Controller position when pressed.
+    c0: Option<[f32; 3]>,
+    /// Screens are tucked away and the restore icon follows the controller.
+    tucking: bool,
+}
+
+/// The restore icon at `pos`, upright, turned to face the headset.
+fn place_stash(vr: &Vr, stash: OverlayHandle, pos: [f32; 3]) {
+    let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+    let mut p = Placement::new(pos, STASH_W_M);
+    p.face(eye);
+    let _ = vr.set_transform(stash, &p.transform());
 }
 
 struct GroupDrag {
@@ -1030,6 +1187,27 @@ fn show(
     let mut last_tap: Option<Instant> = None;
     // Turning a display restarts the session; ignore repeat taps meanwhile.
     let mut rotate_sent: Option<Instant> = None;
+    // Tucking all screens away behind a restore icon.
+    let mut ghost: Option<GhostHold> = None;
+    let mut hidden = layouts.hidden;
+    let mut stash_pos = layouts.stash.unwrap_or([0.0, 1.2, -0.6]);
+    let stash = vr.create_overlay("frame-mac-display.stash", "Frame Display (tucked away)")?;
+    vr.set_width(stash, STASH_W_M)?;
+    vr.enable_mouse(
+        stash,
+        crate::art::STASH_PX as f32,
+        crate::art::STASH_PX as f32,
+    )?;
+    vr.set_raw_once(
+        stash,
+        &mut crate::art::stash_icon(),
+        crate::art::STASH_PX,
+        crate::art::STASH_PX,
+    )?;
+    if hidden {
+        place_stash(&vr, stash, stash_pos);
+        vr.show(stash)?;
+    }
     let start = Instant::now();
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
@@ -1083,8 +1261,11 @@ fn show(
                             screens.push(Screen::new(&vr, &gpu, d, key, place)?);
                         }
                         add_anchor = None;
-                        for s in &screens {
+                        for s in screens.iter_mut() {
                             vr.set_alpha(s.overlay, layouts.opacity);
+                            if hidden {
+                                s.set_hidden(&vr, true);
+                            }
                         }
                         send_arrangement(&screens, &vr, &ctl);
                     }
@@ -1120,7 +1301,8 @@ fn show(
                 screens[i].check_stuck(&ctl);
                 let action = screens[i].handle_input(&vr, &ctl);
                 if screens[i].drag.is_some() {
-                    // Snap to the other screens while it moves, so they line up exactly.
+                    // Free movement; it lines up with a screen it touches once held still for
+                    // a moment, and lets go when pulled away.
                     let others: Vec<Placement> = screens
                         .iter()
                         .enumerate()
@@ -1128,8 +1310,30 @@ fn show(
                         .map(|(_, o)| o.place)
                         .collect();
                     let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
-                    screens[i].place = layout::snap_live(&screens[i].place, &others, eye);
-                    let _ = screens[i].apply_placement(&vr);
+                    let raw = screens[i].place;
+                    let s = &mut screens[i];
+                    let d = s.drag.as_mut().unwrap();
+                    let dist = |a: [f32; 3], b: [f32; 3]| {
+                        (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
+                    };
+                    match d.aligned {
+                        Some(p) if dist(raw.pos, p.pos) < 0.07 => s.place = p,
+                        Some(_) => {
+                            d.aligned = None;
+                            (d.anchor, d.still_since) = (raw.pos, Instant::now());
+                        }
+                        None => {
+                            if dist(raw.pos, d.anchor) > 0.012 {
+                                (d.anchor, d.still_since) = (raw.pos, Instant::now());
+                            } else if d.still_since.elapsed() > ALIGN_AFTER
+                                && let Some(p) = layout::align_to_neighbors(&raw, &others, eye)
+                            {
+                                d.aligned = Some(p);
+                                s.place = p;
+                            }
+                        }
+                    }
+                    let _ = s.apply_placement(&vr);
                 }
                 if action == Action::GroupGrab
                     && let Some(dev) = screens[i].group_device
@@ -1183,17 +1387,40 @@ fn show(
                         portrait,
                     });
                 }
-                if action == Action::Ghost {
-                    let next = OPACITY_STEPS
-                        .iter()
-                        .position(|o| (o - layouts.opacity).abs() < 0.01)
-                        .map_or(0, |k| (k + 1) % OPACITY_STEPS.len());
-                    layouts.opacity = OPACITY_STEPS[next];
-                    info!("screens {:.0}% solid", layouts.opacity * 100.0);
-                    for s in &screens {
-                        vr.set_alpha(s.overlay, layouts.opacity);
+                if action == Action::GhostPress
+                    && let Some(dev) = screens[i].ghost_device
+                {
+                    let c0 = vr
+                        .device_pose(dev)
+                        .map(|c| [c.m[0][3], c.m[1][3], c.m[2][3]]);
+                    ghost = Some(GhostHold {
+                        device: dev,
+                        t0: Instant::now(),
+                        c0,
+                        tucking: false,
+                    });
+                }
+                if action == Action::GhostRelease
+                    && let Some(g) = ghost.take()
+                {
+                    if g.tucking {
+                        // leave the restore icon where it was dropped
+                        layouts.hidden = true;
+                        layouts.stash = Some(stash_pos);
+                        dirty_since.get_or_insert(Instant::now());
+                        info!("screens tucked away; click the icon to bring them back");
+                    } else {
+                        let next = OPACITY_STEPS
+                            .iter()
+                            .position(|o| (o - layouts.opacity).abs() < 0.01)
+                            .map_or(0, |k| (k + 1) % OPACITY_STEPS.len());
+                        layouts.opacity = OPACITY_STEPS[next];
+                        info!("screens {:.0}% solid", layouts.opacity * 100.0);
+                        for s in &screens {
+                            vr.set_alpha(s.overlay, layouts.opacity);
+                        }
+                        dirty_since.get_or_insert(Instant::now());
                     }
-                    dirty_since.get_or_insert(Instant::now());
                 }
                 if action == Action::RemoveDisplay {
                     info!("removing {:?}", screens[i].info.name);
@@ -1210,9 +1437,61 @@ fn show(
             }
             // Numbers on every screen while one is being moved, to arrange them by.
             let arranging = group.is_some() || screens.iter().any(|s| s.drag.is_some());
+            // Holding (or dragging) the ghost button tucks every screen away; the restore icon
+            // follows the controller until it is let go.
+            if let Some(g) = &mut ghost
+                && let Some(c) = vr.device_pose(g.device)
+            {
+                let now = [c.m[0][3], c.m[1][3], c.m[2][3]];
+                let moved = g.c0.is_some_and(|c0| {
+                    (0..3).map(|k| (now[k] - c0[k]).powi(2)).sum::<f32>().sqrt() > 0.04
+                });
+                if !g.tucking && (moved || g.t0.elapsed() > GHOST_HOLD) {
+                    g.tucking = true;
+                    hidden = true;
+                    for s in screens.iter_mut() {
+                        s.set_hidden(&vr, true);
+                    }
+                    let _ = vr.show(stash);
+                }
+                if g.tucking {
+                    // just above the controller tip, off the laser's line
+                    stash_pos = [0, 1, 2].map(|k| now[k] + c.m[k][1] * 0.07 - c.m[k][2] * 0.04);
+                    place_stash(&vr, stash, stash_pos);
+                }
+            }
+            // Clicking the restore icon brings every screen back.
+            while let Some(ev) = vr.poll_overlay_event(stash) {
+                if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                    && ghost.as_ref().is_some_and(|g| g.tucking)
+                {
+                    // let go while pointing at the icon itself
+                    ghost = None;
+                    for s in screens.iter_mut() {
+                        s.ghost_device = None;
+                    }
+                    layouts.hidden = true;
+                    layouts.stash = Some(stash_pos);
+                    dirty_since.get_or_insert(Instant::now());
+                    info!("screens tucked away; click the icon to bring them back");
+                } else if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonDown
+                    && ghost.is_none()
+                {
+                    hidden = false;
+                    layouts.hidden = false;
+                    vr.hide(stash);
+                    for s in screens.iter_mut() {
+                        s.set_hidden(&vr, false);
+                        s.last_hover = Instant::now();
+                    }
+                    dirty_since.get_or_insert(Instant::now());
+                    info!("screens back");
+                }
+            }
             for s in screens.iter_mut() {
-                s.show_badge(&vr, arranging);
-                s.update_bar(&vr, arranging);
+                s.show_badge(&vr, arranging && !hidden);
+                s.update_bar(&vr, arranging, hidden);
+                s.update_size(&vr, hidden);
             }
             if let Some(g) = &mut group
                 && let Some(c) = vr.device_pose(g.device)
@@ -1282,6 +1561,7 @@ fn show(
     for s in screens.drain(..) {
         s.destroy(&vr, &gpu);
     }
+    vr.destroy_overlay(stash);
     if dirty_since.is_some() {
         layouts.save();
     }
