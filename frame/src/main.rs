@@ -3,6 +3,12 @@
 #[cfg(target_os = "linux")]
 mod codec;
 #[cfg(target_os = "linux")]
+mod gpu;
+#[cfg(target_os = "linux")]
+mod openvr;
+#[cfg(target_os = "linux")]
+mod play;
+#[cfg(target_os = "linux")]
 mod v4l2;
 
 use anyhow::Result;
@@ -17,9 +23,11 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         #[cfg(target_os = "linux")]
         Some("selftest") => selftest::run(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("play") => play::run(&args[1..]),
         _ => {
             eprintln!(
-                "frame-display {}\n\nUsage:\n  frame-display selftest [--size WxH] [--frames N] [--out FILE]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed).",
+                "frame-display {}\n\nUsage:\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -67,6 +75,17 @@ mod selftest {
             .unwrap_or(120);
         let mut out = opt(args, "--out").map(std::fs::File::create).transpose()?;
 
+        let use_gpu = args.iter().any(|a| a == "--gpu");
+        let gpu = if use_gpu {
+            Some(crate::gpu::Gpu::new(&[], |_| Vec::new())?)
+        } else {
+            None
+        };
+        let mut conv = match &gpu {
+            Some(g) => Some(crate::gpu::Converter::new(g, w, h)?),
+            None => None,
+        };
+        let (mut gpu_ms, mut gpu_checked, mut gpu_bad) = (Vec::new(), 0u64, 0u64);
         let mut enc = Encoder::new(&EncoderConfig {
             codec: Codec::Hevc,
             width: w,
@@ -91,6 +110,11 @@ mod selftest {
                 for row in by..by + bs {
                     y[row * stride + bx..row * stride + bx + bs].fill(luma_for(i));
                 }
+                // Constant mid-grey luma under the chroma block, so its RGB is predictable.
+                let (cx, cy, cs) = CBLOCK;
+                for row in cy..cy + cs {
+                    y[row * stride + cx..row * stride + cx + cs].fill(100);
+                }
                 for row in 0..(h as usize / 2) {
                     let line = &mut uv[row * stride..row * stride + w as usize];
                     for px in line.chunks_mut(2) {
@@ -98,7 +122,6 @@ mod selftest {
                         px[1] = 128;
                     }
                 }
-                let (cx, cy, cs) = CBLOCK;
                 for row in cy / 2..(cy + cs) / 2 {
                     for x in (cx / 2)..((cx + cs) / 2) {
                         uv[row * stride + x * 2] = U;
@@ -112,6 +135,8 @@ mod selftest {
             enc_ms.push(t0.elapsed().as_secs_f64() * 1e3);
             bytes += pkt.data.len();
             if let Some(f) = out.as_mut() {
+                // Clip format: u32 LE length + one access unit, repeated (see `play`).
+                f.write_all(&(pkt.data.len() as u32).to_le_bytes())?;
                 f.write_all(&pkt.data)?;
             }
             if i == 0 && !pkt.keyframe {
@@ -163,6 +188,40 @@ mod selftest {
                     );
                 }
             }
+            if let (Some(g), Some(c)) = (&gpu, conv.as_mut()) {
+                let layout = crate::gpu::Nv12Layout {
+                    coded_width: fmt.width,
+                    coded_height: fmt.height,
+                    stride: stride as u32,
+                    uv_offset: uv_off as u32,
+                };
+                let t2 = Instant::now();
+                let target = c.convert(g, frame.generation, frame.index, &layout, || {
+                    dec.export_dmabuf(frame.index)
+                })?;
+                gpu_ms.push(t2.elapsed().as_secs_f64() * 1e3);
+                if fi % 10 == 0 {
+                    let rgba = c.read_back(g, target)?;
+                    let px = |x: usize, y: usize| {
+                        let o = (y * w as usize + x) * 4;
+                        (rgba[o] as f64, rgba[o + 1] as f64, rgba[o + 2] as f64)
+                    };
+                    let (r, gr, bl) = px(bx + bs / 2, by + bs / 2);
+                    let want = ((luma_for(fi) as f64 - 16.0) * 255.0 / 219.0).clamp(0.0, 255.0);
+                    let (cr, cg, _) = px(cx + cs / 2, cy + cs / 2);
+                    gpu_checked += 1;
+                    if (r - want).abs() > 10.0
+                        || (gr - want).abs() > 10.0
+                        || (bl - want).abs() > 10.0
+                        || cr < cg + 60.0
+                    {
+                        gpu_bad += 1;
+                        info!(
+                            "frame {fi}: GPU MISMATCH grey ({r},{gr},{bl}) want {want:.0}; red block ({cr},{cg})"
+                        );
+                    }
+                }
+            }
             dec.release(&frame)?;
         }
 
@@ -187,7 +246,16 @@ mod selftest {
             dec_ms.len()
         );
         println!("  pixels: {checked} frames checked, {bad} mismatched");
-        if checked == 0 || bad > 0 {
+        if use_gpu {
+            let (gm, g95) = stat(&gpu_ms);
+            println!(
+                "  gpu NV12→RGBA: median {gm:.2} ms, p95 {g95:.2} ms; {gpu_checked} read back, {gpu_bad} mismatched"
+            );
+        }
+        if let (Some(g), Some(c)) = (&gpu, conv.take()) {
+            c.destroy(g);
+        }
+        if checked == 0 || bad > 0 || gpu_bad > 0 || (use_gpu && gpu_checked == 0) {
             bail!("selftest FAILED");
         }
         println!("selftest OK");
