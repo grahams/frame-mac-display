@@ -3,7 +3,10 @@
 //! (like the size readout) switches between cells of one image instead of being redrawn,
 //! because frequent raw uploads can crash the compositor.
 
-pub const INK: [f32; 3] = [17.0, 17.0, 17.0];
+/// Outlines, shadows and text: a soft near-black.
+pub const INK: [f32; 3] = [38.0, 38.0, 46.0];
+/// How much of the pastels' colour is kept (1: full strength).
+const MUTE: f32 = 0.6;
 pub const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
 pub const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
 
@@ -31,7 +34,12 @@ fn neutral(c: [f32; 3]) -> bool {
 
 /// A fill as drawn in the current theme.
 pub fn themed(c: [f32; 3]) -> [f32; 3] {
-    if !dark() || !neutral(c) {
+    if !neutral(c) {
+        // the colours, toned down: less saturated, and dimmer on a dark panel
+        let l = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        let k = if dark() { 0.86 } else { 1.0 };
+        c.map(|v| (l + (v - l) * MUTE) * k)
+    } else if !dark() {
         c
     } else if c == CARD {
         [30.0, 30.0, 37.0]

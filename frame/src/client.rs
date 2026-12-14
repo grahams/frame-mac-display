@@ -566,7 +566,7 @@ fn tip_zone_mid(k: usize) -> f32 {
 
 /// `pinned`: bars always shown (the bars button shows an open eye) or fading (struck through).
 fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
-    const INK: [f32; 3] = [17.0, 17.0, 17.0];
+    const INK: [f32; 3] = crate::art::INK;
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
     const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
     const SKY: [f32; 3] = [159.0, 216.0, 255.0];
@@ -821,7 +821,7 @@ const BADGE_W_M: f32 = 0.16;
 /// The badge shown on each screen while you arrange them: a big number for a virtual display
 /// ("Frame Display 2" → 2), a monitor for the Mac's own display. Same style as the bar.
 fn badge_image(number: Option<u32>) -> Vec<u8> {
-    const INK: [f32; 3] = [17.0, 17.0, 17.0];
+    const INK: [f32; 3] = crate::art::INK;
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
     const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
     let n = BADGE_PX as f32;
