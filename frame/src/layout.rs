@@ -29,6 +29,12 @@ pub struct Placement {
     pub aspect: f32,
 }
 
+/// Sizes the + / − buttons step through (diagonal, inches): common monitor and TV sizes.
+pub const STANDARD_SIZES_IN: [f32; 24] = [
+    15.0, 17.0, 20.0, 22.0, 24.0, 27.0, 30.0, 32.0, 34.0, 38.0, 40.0, 43.0, 49.0, 55.0, 60.0, 65.0,
+    70.0, 75.0, 85.0, 98.0, 110.0, 120.0, 140.0, 160.0,
+];
+
 pub type Mat3 = [[f32; 3]; 3];
 
 pub fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
@@ -122,6 +128,34 @@ impl Placement {
 
     /// Fit a display whose shape is `aspect` (width / height). If it was saved the other way
     /// round (the display was turned), the long edge swaps: same physical screen, on its side.
+    /// Screen size as a monitor would be sold: the diagonal in inches.
+    pub fn diagonal_in(&self) -> f32 {
+        self.width_m.hypot(self.height_m()) / 0.0254
+    }
+
+    /// Resize to a diagonal (whole inches), keeping the shape.
+    pub fn set_diagonal_in(&mut self, inches: f32) {
+        let k = self.width_m / self.width_m.hypot(self.height_m());
+        self.width_m = (inches.round() * 0.0254 * k).clamp(0.3, 4.0);
+    }
+
+    /// The next standard monitor size up or down, so screens are easy to make the same size.
+    pub fn step_size(&mut self, up: bool) {
+        let now = self.diagonal_in().round();
+        let next = if up {
+            STANDARD_SIZES_IN.iter().copied().find(|&s| s > now + 0.5)
+        } else {
+            STANDARD_SIZES_IN
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < now - 0.5)
+        };
+        if let Some(s) = next {
+            self.set_diagonal_in(s);
+        }
+    }
+
     pub fn fit_aspect(&mut self, aspect: f32) {
         if self.aspect > 0.0 && (self.aspect > 1.0) != (aspect > 1.0) {
             self.width_m = (self.width_m / self.aspect).clamp(0.3, 4.0); // = the old height
@@ -212,16 +246,17 @@ pub fn arrange_row(
         .collect()
 }
 
-/// Snap a dragged screen into line with a screen it is touching: side by side (edges 3 cm
-/// apart on the same curve, same depth, centres, tops or bottoms level) or stacked above /
-/// below (same depth, centres or side edges lined up). Only when an edge is within 6 cm of
-/// meeting a neighbour's; otherwise None and the screen stays exactly where it is held.
+/// Snap a dragged screen to a screen it touches: once an edge comes within 6 cm of a
+/// neighbour's, the edges meet (1 cm apart, same depth, same curve). Side by side, tops,
+/// centres or bottoms also click level when they are within 6 cm of it, and stacked, centres
+/// or sides line up the same way; further off, it slides freely along the edge. None when not
+/// touching: the screen stays exactly where it is held.
 pub fn align_to_neighbors(
     raw: &Placement,
     others: &[Placement],
     eye: [f32; 3],
 ) -> Option<Placement> {
-    const GAP: f32 = 0.03;
+    const GAP: f32 = 0.01;
     const TOUCH: f32 = 0.06;
     let wrap = |x: f32| {
         (x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
@@ -230,12 +265,15 @@ pub fn align_to_neighbors(
         let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
         (dx.atan2(dz), dx.hypot(dz).max(0.2))
     };
-    let closest = |cands: &[f32], v: f32| {
-        cands
+    // the nearest of the lined-up spots if it is close (`scale` turns it into metres),
+    // else where it is
+    let closest = |cands: &[f32], v: f32, scale: f32| {
+        let c = cands
             .iter()
             .copied()
             .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
-            .unwrap()
+            .unwrap();
+        if (c - v).abs() * scale < TOUCH { c } else { v }
     };
     let (a, d) = polar(raw);
     let h = raw.height_m();
@@ -269,6 +307,7 @@ pub fn align_to_neighbors(
                         o.pos[1] - oh / 2.0 + h / 2.0,
                     ],
                     raw.pos[1],
+                    1.0,
                 );
                 consider(err, t, od, y, o);
             }
@@ -280,7 +319,8 @@ pub fn align_to_neighbors(
                 let y = o.pos[1] + sgn * (oh / 2.0 + GAP + h / 2.0);
                 let err = (raw.pos[1] - y).abs();
                 let side = (o.width_m - raw.width_m) / 2.0 / od;
-                let t = closest(&[ob, ob + side, ob - side], a);
+                // a measured from the neighbour, so ±180° doesn't split them
+                let t = closest(&[ob, ob + side, ob - side], ob + wrap(a - ob), od);
                 consider(err, t, od, y, o);
             }
         }
@@ -455,6 +495,27 @@ mod tests {
     }
 
     #[test]
+    fn sizes_step_through_standard_diagonals() {
+        let mut p = Placement::new([0.0, 1.3, -1.2], 0.95);
+        p.aspect = 16.0 / 9.0;
+        p.step_size(true);
+        assert!((p.diagonal_in() - 49.0).abs() < 0.01, "{}", p.diagonal_in()); // 43″ → 49″
+        p.step_size(false);
+        p.step_size(false);
+        assert!((p.diagonal_in() - 40.0).abs() < 0.01);
+        // a portrait screen at the same size has the same diagonal (and the same height as
+        // the landscape one's width)
+        let mut q = p;
+        q.fit_aspect(9.0 / 16.0);
+        assert!((q.diagonal_in() - 40.0).abs() < 0.01);
+        // never past the ends
+        for _ in 0..40 {
+            p.step_size(true);
+        }
+        assert!(p.width_m <= 4.0);
+    }
+
+    #[test]
     fn aligns_only_when_touching() {
         let eye = [0.0, 1.4, 0.0];
         let mut a = Placement::new([0.0, 1.3, -1.2], 1.0);
@@ -467,7 +528,7 @@ mod tests {
             p.yaw += 0.04;
             p
         };
-        let edge = std::f32::consts::PI - (0.5 + 0.03 + 0.5) / 1.2;
+        let edge = std::f32::consts::PI - (0.5 + 0.01 + 0.5) / 1.2;
         // nearly touching on the right, a bit deeper and higher: lines up exactly
         let p =
             align_to_neighbors(&at(edge + 0.03 / 1.2, 1.28, 1.33), &[a], eye).expect("touching");
@@ -483,7 +544,11 @@ mod tests {
             eye,
         )
         .expect("stacked");
-        assert!((above.pos[1] - (1.3 + 0.5625 + 0.03)).abs() < 1e-4);
+        assert!((above.pos[1] - (1.3 + 0.5625 + 0.01)).abs() < 1e-4);
+        // touching on the right but 15 cm lower: edges meet, the height is left alone
+        let low = align_to_neighbors(&at(edge, 1.2, 1.15), &[a], eye).expect("touching");
+        assert!((low.pos[1] - 1.15).abs() < 1e-5);
+        assert!((low.pos[0].atan2(low.pos[2]) - edge).abs() < 1e-4);
         assert!((above.pos[0].atan2(above.pos[2]).abs() - std::f32::consts::PI).abs() < 1e-4);
     }
 

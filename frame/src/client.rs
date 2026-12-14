@@ -25,18 +25,21 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_PX: (u32, u32) = (992, 72);
-const BAR_W_M: f32 = 0.485;
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ move all ][ ghost ][ rotate ][ add ][ × ]
+const BAR_PX: (u32, u32) = (1084, 72);
+const BAR_W_M: f32 = 0.53;
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ ghost ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
 const ZONE_GRIP: (f32, f32) = (188.0, 428.0);
 const ZONE_TURN: (f32, f32) = (440.0, 524.0);
-const ZONE_ALL: (f32, f32) = (532.0, 616.0);
-const ZONE_GHOST: (f32, f32) = (624.0, 708.0);
-const ZONE_ROTATE: (f32, f32) = (716.0, 800.0);
-const ZONE_ADD: (f32, f32) = (808.0, 892.0);
-const ZONE_REMOVE: (f32, f32) = (900.0, 984.0);
+const ZONE_CURVE: (f32, f32) = (532.0, 616.0);
+const ZONE_ALL: (f32, f32) = (624.0, 708.0);
+const ZONE_GHOST: (f32, f32) = (716.0, 800.0);
+const ZONE_ROTATE: (f32, f32) = (808.0, 892.0);
+const ZONE_ADD: (f32, f32) = (900.0, 984.0);
+const ZONE_REMOVE: (f32, f32) = (992.0, 1076.0);
+/// Curve button steps (OpenVR curvature: the fraction of a circle the screen would span).
+const CURVE_STEPS: [f32; 4] = [0.0, 0.08, 0.16, 0.25];
 /// Screen opacity steps for the ghost button (1 = solid).
 const OPACITY_STEPS: [f32; 5] = [1.0, 0.7, 0.45, 0.25, 0.12];
 /// Size readout: shown this long after the last resize.
@@ -46,13 +49,10 @@ const SIZE_CELL_W_M: f32 = 0.05;
 const STASH_W_M: f32 = 0.09;
 /// Hold the ghost button this long (or drag it) to tuck all screens away.
 const GHOST_HOLD: Duration = Duration::from_millis(450);
-/// A dragged screen lines up with a screen it touches once held still this long.
-const ALIGN_AFTER: Duration = Duration::from_millis(350);
 /// The bar shows while you point at its screen, and hides this long after.
 const BAR_LINGER: Duration = Duration::from_millis(2500);
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
-const SIZE_STEP: f32 = 1.15;
 
 enum NetEvent {
     Connected(String),
@@ -266,11 +266,6 @@ struct Drag {
     rot: layout::Mat3,
     /// Screen centre in the controller's frame.
     offset: [f32; 3],
-    /// Where the screen was when it last moved noticeably, and since when it has been still.
-    anchor: [f32; 3],
-    still_since: Instant,
-    /// Lined up with a neighbour (it stays put until pulled away).
-    aligned: Option<Placement>,
     /// Turn button: the screen pivots on its centre and doesn't move.
     turn_only: bool,
 }
@@ -305,6 +300,8 @@ struct Screen {
     /// Created on the first resize, so connecting doesn't upload them for every screen.
     size_cells: Option<[OverlayHandle; 4]>,
     last_resize: Option<Instant>,
+    /// Thumbstick resizing builds up here until it makes a whole inch.
+    scroll_in: f32,
     size_digits: Option<[u32; 4]>,
     /// The controller holding this screen's ghost button.
     ghost_device: Option<u32>,
@@ -312,7 +309,7 @@ struct Screen {
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ turn ][ move all ][ ghost ][ rotate ][ add ][ × ]
+///   [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ ghost ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
 fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
@@ -331,6 +328,7 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_PLUS, WHITE, 14.0),
         (ZONE_GRIP, LAVENDER, 32.0),
         (ZONE_TURN, [170.0, 232.0, 226.0], 14.0),
+        (ZONE_CURVE, [238.0, 204.0, 250.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
         (ZONE_GHOST, [236.0, 236.0, 246.0], 14.0),
         (ZONE_ADD, MINT, 14.0),
@@ -387,6 +385,18 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         line(p.0, p.1, p.0 - ux - uy * 0.8, p.1 - uy + ux * 0.8, 2.5);
         line(p.0, p.1, p.0 - ux + uy * 0.8, p.1 - uy - ux * 0.8, 2.5);
     }
+    // curve: a curved monitor seen from above, on its stand
+    let kx = mid(ZONE_CURVE);
+    let arc = |x: f32| cy - 2.0 - 0.018 * (x - kx).powi(2) + 10.0;
+    for k in 0..12 {
+        let (x0, x1) = (
+            kx - 26.0 + k as f32 * 52.0 / 12.0,
+            kx - 26.0 + (k + 1) as f32 * 52.0 / 12.0,
+        );
+        line(x0, arc(x0) - 10.0, x1, arc(x1) - 10.0, 3.5);
+    }
+    line(kx, cy - 2.0, kx, cy + 13.0, 3.0);
+    line(kx - 11.0, cy + 15.0, kx + 11.0, cy + 15.0, 3.0);
     // move all: four-way arrows
     let (gx, gy, arm) = (mid(ZONE_ALL), cy, 19.0);
     line(gx - arm, gy, gx + arm, gy, 2.5);
@@ -710,6 +720,7 @@ impl Screen {
             bar_shown: true,
             size_cells: None,
             last_resize: None,
+            scroll_in: 0.0,
             size_digits: None,
             ghost_device: None,
         };
@@ -772,7 +783,7 @@ impl Screen {
         }
         let Some(cells) = self.size_cells else { return };
         let digits = on.then(|| {
-            let inches = (self.place.width_m.hypot(self.height_m()) / 0.0254).round() as u32;
+            let inches = self.place.diagonal_in().round() as u32;
             let (h, t, o) = (inches / 100 % 10, inches / 10 % 10, inches % 10);
             [
                 if h == 0 { crate::art::CELL_BLANK } else { h },
@@ -989,13 +1000,19 @@ impl Screen {
                 let x = unsafe { ev.data.mouse }.x;
                 let within = |(x0, x1): (f32, f32)| x >= x0 - 4.0 && x <= x1 + 4.0;
                 if within(ZONE_MINUS) || within(ZONE_PLUS) {
-                    let k = if within(ZONE_PLUS) {
-                        SIZE_STEP
-                    } else {
-                        1.0 / SIZE_STEP
-                    };
-                    self.place.width_m = (self.place.width_m * k).clamp(0.3, 4.0);
+                    // standard sizes (24″, 27″, 32″…), so screens are easy to match
+                    self.place.step_size(within(ZONE_PLUS));
                     self.last_resize = Some(Instant::now());
+                    let _ = self.apply_placement(vr);
+                    action = action.max(Action::Changed);
+                } else if within(ZONE_CURVE) {
+                    // flat → slight → medium → strong → flat (from wherever the stick left it)
+                    let now = self.place.curvature;
+                    self.place.curvature = CURVE_STEPS
+                        .iter()
+                        .copied()
+                        .find(|&c| c > now + 0.01)
+                        .unwrap_or(0.0);
                     let _ = self.apply_placement(vr);
                     action = action.max(Action::Changed);
                 } else if within(ZONE_ALL) {
@@ -1034,9 +1051,6 @@ impl Screen {
                             device: dev,
                             rot,
                             offset,
-                            anchor: self.place.pos,
-                            still_since: Instant::now(),
-                            aligned: None,
                             turn_only,
                         });
                     }
@@ -1057,7 +1071,14 @@ impl Screen {
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
-                self.place.width_m = (self.place.width_m * (1.0 + s.ydelta * 0.04)).clamp(0.3, 4.0);
+                // in whole inches: the stick's motion builds up until it makes an inch
+                self.scroll_in += s.ydelta * self.place.diagonal_in() * 0.04;
+                let whole = self.scroll_in.trunc();
+                if whole != 0.0 {
+                    self.scroll_in -= whole;
+                    self.place
+                        .set_diagonal_in(self.place.diagonal_in().round() + whole);
+                }
                 if s.ydelta != 0.0 {
                     self.last_resize = Some(Instant::now());
                 }
@@ -1335,8 +1356,7 @@ fn show(
                 if screens[i].drag.as_ref().is_some_and(|d| d.turn_only) {
                     let _ = screens[i].apply_placement(&vr);
                 } else if screens[i].drag.is_some() {
-                    // Free movement; it lines up with a screen it touches once held still for
-                    // a moment, and lets go when pulled away.
+                    // Free movement; edges snap together when it touches another screen.
                     let others: Vec<Placement> = screens
                         .iter()
                         .enumerate()
@@ -1346,26 +1366,9 @@ fn show(
                     let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
                     let raw = screens[i].place;
                     let s = &mut screens[i];
-                    let d = s.drag.as_mut().unwrap();
-                    let dist = |a: [f32; 3], b: [f32; 3]| {
-                        (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
-                    };
-                    match d.aligned {
-                        Some(p) if dist(raw.pos, p.pos) < 0.07 => s.place = p,
-                        Some(_) => {
-                            d.aligned = None;
-                            (d.anchor, d.still_since) = (raw.pos, Instant::now());
-                        }
-                        None => {
-                            if dist(raw.pos, d.anchor) > 0.012 {
-                                (d.anchor, d.still_since) = (raw.pos, Instant::now());
-                            } else if d.still_since.elapsed() > ALIGN_AFTER
-                                && let Some(p) = layout::align_to_neighbors(&raw, &others, eye)
-                            {
-                                d.aligned = Some(p);
-                                s.place = p;
-                            }
-                        }
+                    // the controller sets `raw` afresh each frame, so it lets go by itself
+                    if let Some(p) = layout::align_to_neighbors(&raw, &others, eye) {
+                        s.place = p;
                     }
                     let _ = s.apply_placement(&vr);
                 }
