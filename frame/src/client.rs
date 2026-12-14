@@ -25,30 +25,29 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_PX: (u32, u32) = (1084, 72);
-const BAR_W_M: f32 = 0.53;
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ ghost ][ rotate ][ add ][ × ]
+const BAR_PX: (u32, u32) = (1176, 72);
+const BAR_W_M: f32 = 0.575;
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
 const ZONE_GRIP: (f32, f32) = (188.0, 428.0);
 const ZONE_TURN: (f32, f32) = (440.0, 524.0);
 const ZONE_CURVE: (f32, f32) = (532.0, 616.0);
 const ZONE_ALL: (f32, f32) = (624.0, 708.0);
-const ZONE_GHOST: (f32, f32) = (716.0, 800.0);
-const ZONE_ROTATE: (f32, f32) = (808.0, 892.0);
-const ZONE_ADD: (f32, f32) = (900.0, 984.0);
-const ZONE_REMOVE: (f32, f32) = (992.0, 1076.0);
+const ZONE_BARS: (f32, f32) = (716.0, 800.0);
+const ZONE_STASH: (f32, f32) = (808.0, 892.0);
+const ZONE_ROTATE: (f32, f32) = (900.0, 984.0);
+const ZONE_ADD: (f32, f32) = (992.0, 1076.0);
+const ZONE_REMOVE: (f32, f32) = (1084.0, 1168.0);
 /// Curve button steps (OpenVR curvature: the fraction of a circle the screen would span).
 const CURVE_STEPS: [f32; 4] = [0.0, 0.08, 0.16, 0.25];
-/// Screen opacity steps for the ghost button (1 = solid).
-const OPACITY_STEPS: [f32; 5] = [1.0, 0.7, 0.45, 0.25, 0.12];
 /// Size readout: shown this long after the last resize.
 const SIZE_SHOWN_FOR: Duration = Duration::from_millis(1500);
 const SIZE_CELL_W_M: f32 = 0.05;
 /// Restore icon left behind when all screens are tucked away.
 const STASH_W_M: f32 = 0.09;
-/// Hold the ghost button this long (or drag it) to tuck all screens away.
-const GHOST_HOLD: Duration = Duration::from_millis(450);
+/// How long a control bar takes to fade in or out.
+const BAR_FADE: Duration = Duration::from_millis(250);
 /// The bar shows while you point at its screen, and hides this long after.
 const BAR_LINGER: Duration = Duration::from_millis(2500);
 /// Tap × twice within this time to remove a display.
@@ -299,6 +298,9 @@ struct Screen {
     /// When the laser was last on this screen or its bar (the bar hides a while after).
     last_hover: Instant,
     bar_shown: bool,
+    /// Bar fade: current alpha, and whether the bars always stay (shown in the bar image).
+    bar_alpha: f32,
+    pinned: bool,
     /// Size readout (diagonal in inches): four cells of the digit sheet, shown while resizing.
     /// Created on the first resize, so connecting doesn't upload them for every screen.
     size_cells: Option<[OverlayHandle; 4]>,
@@ -306,15 +308,16 @@ struct Screen {
     /// Thumbstick resizing builds up here until it makes a whole inch.
     scroll_in: f32,
     size_digits: Option<[u32; 4]>,
-    /// The controller holding this screen's ghost button.
-    ghost_device: Option<u32>,
+    /// The controller holding this screen's tuck-away button.
+    stash_device: Option<u32>,
 }
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ ghost ][ rotate ][ add ][ × ]
+///   [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
-fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
+/// `pinned`: bars always shown (the bars button shows an open eye) or fading (struck through).
+fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
     const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
@@ -333,7 +336,12 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_TURN, [170.0, 232.0, 226.0], 14.0),
         (ZONE_CURVE, [238.0, 204.0, 250.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
-        (ZONE_GHOST, crate::art::LAVENDER, 14.0),
+        (
+            ZONE_BARS,
+            if pinned { WHITE } else { [226.0, 226.0, 238.0] },
+            14.0,
+        ),
+        (ZONE_STASH, LAVENDER, 14.0),
         (ZONE_ADD, MINT, 14.0),
     ];
     if removable {
@@ -421,8 +429,8 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
             2.5,
         );
     }
-    // hide (tap: see-through; hold or drag: tuck every screen away): an eye, struck through
-    let (hx, ew, eh) = (mid(ZONE_GHOST), 22.0, 12.0);
+    // bars: an eye, open while the bars stay, struck through while they fade away
+    let (hx, ew, eh) = (mid(ZONE_BARS), 22.0, 12.0);
     let lid = |x: f32| eh * (1.0 - (x / ew).powi(2)).max(0.0);
     for k in 0..14 {
         let (x0, x1) = (
@@ -445,7 +453,24 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
             2.6,
         );
     }
-    line(hx - 17.0, cy + 17.0, hx + 17.0, cy - 17.0, 3.5);
+    if !pinned {
+        line(hx - 17.0, cy + 17.0, hx + 17.0, cy - 17.0, 3.5);
+    }
+    // tuck away: three little screens dropping into a tray
+    let sx = mid(ZONE_STASH);
+    for (ox, oy) in [(-13.0f32, -14.0f32), (0.0, -18.0), (13.0, -14.0)] {
+        let (x0, x1, y0, y1) = (sx + ox - 5.0, sx + ox + 5.0, cy + oy - 4.0, cy + oy + 4.0);
+        line(x0, y0, x1, y0, 2.0);
+        line(x1, y0, x1, y1, 2.0);
+        line(x1, y1, x0, y1, 2.0);
+        line(x0, y1, x0, y0, 2.0);
+    }
+    line(sx, cy - 6.0, sx, cy + 5.0, 2.5);
+    line(sx, cy + 6.0, sx - 6.0, cy, 2.5);
+    line(sx, cy + 6.0, sx + 6.0, cy, 2.5);
+    line(sx - 20.0, cy + 6.0, sx - 20.0, cy + 15.0, 3.0);
+    line(sx - 20.0, cy + 15.0, sx + 20.0, cy + 15.0, 3.0);
+    line(sx + 20.0, cy + 15.0, sx + 20.0, cy + 6.0, 3.0);
     // add: a screen outline with a plus beside it
     let (ax, s) = (mid(ZONE_ADD) - 7.0, 3.0);
     for (x0, y0, x1, y1) in [
@@ -661,10 +686,12 @@ enum Action {
     RemoveDisplay,
     /// Rotate: portrait ↔ landscape.
     Rotate,
-    /// Ghost button pressed: a tap steps how see-through the screens are; holding or
-    /// dragging it tucks every screen away behind a restore icon.
-    GhostPress,
-    GhostRelease,
+    /// Tuck-away button pressed / let go: every screen hides behind a restore icon that
+    /// follows the controller and stays where it is dropped.
+    StashPress,
+    StashRelease,
+    /// Bars button: always show the control bars, or fade them until pointed at.
+    BarsToggle,
 }
 
 impl Screen {
@@ -700,7 +727,7 @@ impl Screen {
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
         vr.set_raw_once(
             bar,
-            &mut bar_image(info.kind == proto::DisplayKind::Virtual, false),
+            &mut bar_image(info.kind == proto::DisplayKind::Virtual, false, false),
             BAR_PX.0,
             BAR_PX.1,
         )?;
@@ -726,11 +753,13 @@ impl Screen {
             badge_shown: false,
             last_hover: Instant::now(), // show the bar briefly when the screen appears
             bar_shown: true,
+            bar_alpha: 1.0,
+            pinned: false,
             size_cells: None,
             last_resize: None,
             scroll_in: 0.0,
             size_digits: None,
-            ghost_device: None,
+            stash_device: None,
         };
         s.apply_placement(vr)?;
         vr.show(overlay)?;
@@ -751,25 +780,39 @@ impl Screen {
         vr.set_transform(self.bar, &self.place.bar_transform(self.height_m(), bar_h))
     }
 
-    /// Show the bar while it is in use or recently pointed at; hide it otherwise.
-    fn update_bar(&mut self, vr: &Vr, busy: bool, hidden: bool) {
-        // while tucked away, only a bar whose ghost button is still held stays (so its
+    /// Show the bar while it is in use or recently pointed at (or always, when pinned); fade
+    /// it out otherwise.
+    fn update_bar(&mut self, vr: &Vr, busy: bool, hidden: bool, dt: f32) {
+        // while tucked away, only a bar whose tuck-away button is still held stays (so its
         // button-up arrives)
         let on = if hidden {
-            self.ghost_device.is_some()
+            self.stash_device.is_some()
         } else {
-            busy || self.drag.is_some()
+            self.pinned
+                || busy
+                || self.drag.is_some()
                 || self.group_device.is_some()
                 || self.remove_armed.is_some()
                 || self.last_hover.elapsed() < BAR_LINGER
         };
-        if on != self.bar_shown {
-            if on {
-                let _ = vr.show(self.bar);
-            } else {
-                vr.hide(self.bar);
-            }
-            self.bar_shown = on;
+        let target = if on { 1.0 } else { 0.0 };
+        if self.bar_alpha == target && self.bar_shown == on {
+            return;
+        }
+        if on && !self.bar_shown {
+            let _ = vr.show(self.bar);
+            self.bar_shown = true;
+        }
+        let step = dt / BAR_FADE.as_secs_f32();
+        self.bar_alpha = if on {
+            (self.bar_alpha + step).min(1.0)
+        } else {
+            (self.bar_alpha - step).max(0.0)
+        };
+        vr.set_alpha(self.bar, self.bar_alpha);
+        if !on && self.bar_alpha == 0.0 {
+            vr.hide(self.bar);
+            self.bar_shown = false;
         }
     }
 
@@ -1026,9 +1069,11 @@ impl Screen {
                 } else if within(ZONE_ALL) {
                     self.group_device = Some(ev.trackedDeviceIndex);
                     action = action.max(Action::GroupGrab);
-                } else if within(ZONE_GHOST) {
-                    self.ghost_device = Some(ev.trackedDeviceIndex);
-                    action = action.max(Action::GhostPress);
+                } else if within(ZONE_STASH) {
+                    self.stash_device = Some(ev.trackedDeviceIndex);
+                    action = action.max(Action::StashPress);
+                } else if within(ZONE_BARS) {
+                    action = action.max(Action::BarsToggle);
                 } else if removable && within(ZONE_ROTATE) {
                     action = action.max(Action::Rotate);
                 } else if within(ZONE_ADD) {
@@ -1073,9 +1118,9 @@ impl Screen {
                 self.group_device = None;
                 action = action.max(Action::GroupRelease);
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
-                && self.ghost_device.take().is_some()
+                && self.stash_device.take().is_some()
             {
-                action = action.max(Action::GhostRelease);
+                action = action.max(Action::StashRelease);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
@@ -1120,13 +1165,18 @@ impl Screen {
     /// Redraw the bar (× armed or not). Raw uploads are costly for the compositor, so they
     /// only happen on a tap, at most a few times a second.
     fn upload_bar(&mut self, vr: &Vr) {
-        if self.last_bar_upload.elapsed() < Duration::from_millis(300) {
+        self.upload_bar_if(vr, false);
+    }
+
+    /// `force`: a deliberate tap (the bars button), drawn even if the bar changed just now.
+    fn upload_bar_if(&mut self, vr: &Vr, force: bool) {
+        if !force && self.last_bar_upload.elapsed() < Duration::from_millis(300) {
             return;
         }
         let removable = self.info.kind == proto::DisplayKind::Virtual;
         let _ = vr.set_raw_once(
             self.bar,
-            &mut bar_image(removable, self.remove_armed.is_some()),
+            &mut bar_image(removable, self.remove_armed.is_some(), self.pinned),
             BAR_PX.0,
             BAR_PX.1,
         );
@@ -1146,11 +1196,6 @@ impl Screen {
 
 struct GhostHold {
     device: u32,
-    t0: Instant,
-    /// Controller position when pressed.
-    c0: Option<[f32; 3]>,
-    /// Screens are tucked away and the restore icon follows the controller.
-    tucking: bool,
 }
 
 /// The restore icon at `pos`, upright, turned to face the headset.
@@ -1272,8 +1317,11 @@ fn show(
     let start = Instant::now();
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
+    let mut last_tick = Instant::now();
     let result = (|| -> Result<()> {
         loop {
+            let frame_dt = last_tick.elapsed().as_secs_f32().min(0.1);
+            last_tick = Instant::now();
             if seconds.is_some_and(|s| start.elapsed().as_secs_f64() > s) || vr.poll_quit() {
                 return Ok(());
             }
@@ -1323,7 +1371,10 @@ fn show(
                         }
                         add_anchor = None;
                         for s in screens.iter_mut() {
-                            vr.set_alpha(s.overlay, layouts.opacity);
+                            if layouts.bars_pinned && !s.pinned {
+                                s.pinned = true;
+                                s.upload_bar_if(&vr, true);
+                            }
                             if hidden {
                                 s.set_hidden(&vr, true);
                             }
@@ -1432,40 +1483,40 @@ fn show(
                         portrait,
                     });
                 }
-                if action == Action::GhostPress
-                    && let Some(dev) = screens[i].ghost_device
+                if action == Action::StashPress
+                    && let Some(dev) = screens[i].stash_device
                 {
-                    let c0 = vr
-                        .device_pose(dev)
-                        .map(|c| [c.m[0][3], c.m[1][3], c.m[2][3]]);
-                    ghost = Some(GhostHold {
-                        device: dev,
-                        t0: Instant::now(),
-                        c0,
-                        tucking: false,
-                    });
-                }
-                if action == Action::GhostRelease
-                    && let Some(g) = ghost.take()
-                {
-                    if g.tucking {
-                        // leave the restore icon where it was dropped
-                        layouts.hidden = true;
-                        layouts.stash = Some(stash_pos);
-                        dirty_since.get_or_insert(Instant::now());
-                        info!("screens tucked away; click the icon to bring them back");
-                    } else {
-                        let next = OPACITY_STEPS
-                            .iter()
-                            .position(|o| (o - layouts.opacity).abs() < 0.01)
-                            .map_or(0, |k| (k + 1) % OPACITY_STEPS.len());
-                        layouts.opacity = OPACITY_STEPS[next];
-                        info!("screens {:.0}% solid", layouts.opacity * 100.0);
-                        for s in &screens {
-                            vr.set_alpha(s.overlay, layouts.opacity);
-                        }
-                        dirty_since.get_or_insert(Instant::now());
+                    // every screen goes; the restore icon follows the controller until let go
+                    ghost = Some(GhostHold { device: dev });
+                    layouts.stash_view = Some(layout::viewer(vr.hmd_pose().as_ref()));
+                    hidden = true;
+                    for s in screens.iter_mut() {
+                        s.set_hidden(&vr, true);
                     }
+                    let _ = vr.show(stash);
+                }
+                if action == Action::StashRelease && ghost.take().is_some() {
+                    // leave the restore icon where it was dropped
+                    layouts.hidden = true;
+                    layouts.stash = Some(stash_pos);
+                    dirty_since.get_or_insert(Instant::now());
+                    info!("screens tucked away; click the icon to bring them back");
+                }
+                if action == Action::BarsToggle {
+                    layouts.bars_pinned = !layouts.bars_pinned;
+                    info!(
+                        "control bars {}",
+                        if layouts.bars_pinned {
+                            "always shown"
+                        } else {
+                            "fade until pointed at"
+                        }
+                    );
+                    for s in screens.iter_mut() {
+                        s.pinned = layouts.bars_pinned;
+                        s.upload_bar_if(&vr, true);
+                    }
+                    dirty_since.get_or_insert(Instant::now());
                 }
                 if action == Action::RemoveDisplay {
                     info!("removing {:?}", screens[i].info.name);
@@ -1482,38 +1533,24 @@ fn show(
             }
             // Numbers on every screen while one is being moved, to arrange them by.
             let arranging = group.is_some() || screens.iter().any(|s| s.drag.is_some());
-            // Holding (or dragging) the ghost button tucks every screen away; the restore icon
-            // follows the controller until it is let go.
-            if let Some(g) = &mut ghost
+            // While the tuck-away button is held, the restore icon follows the controller.
+            if let Some(g) = &ghost
                 && let Some(c) = vr.device_pose(g.device)
             {
                 let now = [c.m[0][3], c.m[1][3], c.m[2][3]];
-                let moved = g.c0.is_some_and(|c0| {
-                    (0..3).map(|k| (now[k] - c0[k]).powi(2)).sum::<f32>().sqrt() > 0.04
-                });
-                if !g.tucking && (moved || g.t0.elapsed() > GHOST_HOLD) {
-                    g.tucking = true;
-                    hidden = true;
-                    for s in screens.iter_mut() {
-                        s.set_hidden(&vr, true);
-                    }
-                    let _ = vr.show(stash);
-                }
-                if g.tucking {
-                    // just above the controller tip, off the laser's line
-                    stash_pos = [0, 1, 2].map(|k| now[k] + c.m[k][1] * 0.07 - c.m[k][2] * 0.04);
-                    place_stash(&vr, stash, stash_pos);
-                }
+                // just above the controller tip, off the laser's line
+                stash_pos = [0, 1, 2].map(|k| now[k] + c.m[k][1] * 0.07 - c.m[k][2] * 0.04);
+                place_stash(&vr, stash, stash_pos);
             }
             // Clicking the restore icon brings every screen back.
             while let Some(ev) = vr.poll_overlay_event(stash) {
                 if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
-                    && ghost.as_ref().is_some_and(|g| g.tucking)
+                    && ghost.is_some()
                 {
                     // let go while pointing at the icon itself
                     ghost = None;
                     for s in screens.iter_mut() {
-                        s.ghost_device = None;
+                        s.stash_device = None;
                     }
                     layouts.hidden = true;
                     layouts.stash = Some(stash_pos);
@@ -1525,6 +1562,19 @@ fn show(
                     hidden = false;
                     layouts.hidden = false;
                     vr.hide(stash);
+                    // Moved since tucking them away (to the couch, say)? They come along,
+                    // arranged around you as before.
+                    let now = layout::viewer(vr.hmd_pose().as_ref());
+                    if let Some(from) = layouts.stash_view.take()
+                        && layout::moved_enough(from, now)
+                    {
+                        for s in screens.iter_mut() {
+                            s.place = layout::carry(&s.place, from, now);
+                            let _ = s.apply_placement(&vr);
+                            layouts.screens.insert(s.key.clone(), s.place);
+                        }
+                        info!("screens brought to where you are now");
+                    }
                     for s in screens.iter_mut() {
                         s.set_hidden(&vr, false);
                         s.last_hover = Instant::now();
@@ -1535,7 +1585,7 @@ fn show(
             }
             for s in screens.iter_mut() {
                 s.show_badge(&vr, arranging && !hidden);
-                s.update_bar(&vr, arranging, hidden);
+                s.update_bar(&vr, arranging, hidden, frame_dt);
                 s.update_size(&vr, hidden);
             }
             if let Some(g) = &mut group
@@ -1663,7 +1713,11 @@ mod tests {
 
     #[test]
     fn bar_image_is_opaque_in_the_middle() {
-        let img = super::bar_image(true, std::env::var_os("BAR_ARMED").is_some());
+        let img = super::bar_image(
+            true,
+            std::env::var_os("BAR_ARMED").is_some(),
+            std::env::var_os("BAR_PINNED").is_some(),
+        );
         let (w, h) = super::BAR_PX;
         let mid = (((h / 2) * w + w / 4) * 4) as usize;
         assert_eq!(img[mid + 3], 255);
