@@ -146,6 +146,13 @@ pub enum ClientMsg {
         names: Vec<String>,
         active: Option<u32>,
     },
+    /// Mouse into VR: the dot reached display `display` at (x, y) (0..1 from the top left);
+    /// the Mac's cursor comes back there.
+    PointerEnter {
+        display: u32,
+        x: f32,
+        y: f32,
+    },
 }
 
 /// Messages from the Mac (host) to the Frame (client).
@@ -180,6 +187,23 @@ pub enum HostMsg {
     },
     /// The Mac's own screens are dark while its display is in the headset.
     HeadsetOnly(bool),
+    /// Mouse into VR: the Mac's cursor left display `display` at (x, y) (0..1 from the top
+    /// left) and is now a dot in VR, moved by `PointerDelta` (points) and clicking with
+    /// `PointerClick`.
+    PointerLeft {
+        display: u32,
+        x: f32,
+        y: f32,
+    },
+    PointerDelta {
+        dx: f32,
+        dy: f32,
+    },
+    PointerClick {
+        down: bool,
+    },
+    /// The cursor went back to the Mac by itself (Esc, the laser): hide the dot.
+    PointerBack,
 }
 
 /// The Mac's settings as the headset's menu shows them. Lists are the choices, as labels.
@@ -193,6 +217,8 @@ pub struct HostSettings {
     pub resolution: u32,
     pub qualities: Vec<String>,
     pub quality: u32,
+    /// Mouse into VR is on.
+    pub mouse_escape: bool,
 }
 
 /// One change from the headset's settings page.
@@ -204,6 +230,7 @@ pub enum SettingChange {
     Resolution(u32),
     /// Index into `HostSettings::qualities`.
     Quality(u32),
+    MouseEscape(bool),
 }
 
 /// Header of one video datagram. The payload (a slice of the encoded frame) follows.

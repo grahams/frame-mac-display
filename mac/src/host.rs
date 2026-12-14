@@ -439,6 +439,16 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     let mut pointer: HashMap<u32, (f32, f32)> = HashMap::new();
     let cg = |d: u32| streams.get(d as usize).map(|s| s.cg_id);
     let mut look = tokio::time::interval(std::time::Duration::from_secs(5));
+    // mouse into VR: the cursor can leave these displays' outer edges
+    let (esc_tx, mut esc_rx) = tokio::sync::mpsc::unbounded_channel::<HostMsg>();
+    crate::escape::set_session(Some((
+        esc_tx,
+        streams
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.cg_id, i as u32))
+            .collect(),
+    )));
     let result = loop {
         tokio::select! {
             _ = look.tick() => {
@@ -460,11 +470,14 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                     ClientMsg::Quality { display, bitrate_kbps, .. } => {
                         if let Some(s) = streams.get(display as usize) { s.encoder.set_bitrate(bitrate_kbps * 1000) }
                     }
+                    ClientMsg::PointerEnter { display, x, y } => crate::escape::enter(display, x, y),
                     ClientMsg::PointerMove { display, x, y } => if let Some(id) = cg(display) {
+                        crate::escape::laser_used();
                         pointer.insert(display, (x, y));
                         injector.move_to(id, x, y);
                     },
                     ClientMsg::PointerButton { display, button, down } => if let Some(id) = cg(display) {
+                        crate::escape::laser_used();
                         let (x, y) = pointer.get(&display).copied().unwrap_or((0.5, 0.5));
                         injector.button(id, button, down, x, y);
                     },
@@ -502,6 +515,11 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                             });
                         }
                     }
+                    ClientMsg::ChangeSetting(proto::SettingChange::MouseEscape(on)) => {
+                        info!("headset: mouse into VR {}", if on { "on" } else { "off" });
+                        app.update_settings_quietly(|s| s.mouse_escape = on);
+                        crate::escape::set_enabled(on);
+                    }
                     ClientMsg::ChangeSetting(c) => {
                         let changed = app.settings().apply(&c);
                         if changed {
@@ -518,6 +536,9 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                 }
             }
             e = conn.closed() => break Err(e.into()),
+            Some(m) = esc_rx.recv() => {
+                let _ = net::send_msg(&mut tx, &m).await;
+            }
             _ = app.picked.notified() => {
                 let pick = app.pick.lock().unwrap().take();
                 if let Some(index) = pick {
@@ -542,6 +563,7 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         }
     };
     sender.abort();
+    crate::escape::set_session(None); // the cursor is the Mac's again
     drop(headset_only); // the Mac's screens come back
     app.set_status(|st| {
         st.headset_only = false;

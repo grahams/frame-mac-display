@@ -76,6 +76,31 @@ enum NetEvent {
     SelectSession(Option<u32>),
     /// The Mac's own screens are dark (its display is in the headset).
     HeadsetOnly(bool),
+    /// Mouse into VR: the Mac's cursor left a screen (display index, x, y from the top left),
+    /// moved (points), clicked, or went back to the Mac by itself.
+    PointerLeft(u32, f32, f32),
+    PointerDelta(f32, f32),
+    PointerClick(bool),
+    PointerBack,
+}
+
+/// Radians the VR dot turns per point of Mac mouse movement.
+const DOT_PER_POINT: f32 = 0.0012;
+const DOT_W_M: f32 = 0.022;
+
+/// The Mac's mouse out in VR: a dot at a direction from your eyes and a distance.
+struct Dot {
+    yaw: f32,
+    pitch: f32,
+    depth: f32,
+}
+
+impl Dot {
+    fn dir(&self) -> [f32; 3] {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        [sy * cp, sp, cy * cp]
+    }
 }
 
 /// From the menu to the network thread.
@@ -323,6 +348,15 @@ fn night() -> bool {
     !(7..19).contains(&hour)
 }
 
+/// Put the VR dot where it points, facing you.
+fn place_dot(vr: &Vr, h: OverlayHandle, d: &Dot, eye: [f32; 3]) {
+    let dir = d.dir();
+    let mut p = layout::Placement::new([0, 1, 2].map(|i| eye[i] + dir[i] * d.depth), DOT_W_M);
+    p.face(eye);
+    p.pitch = d.pitch; // square to the line of sight
+    let _ = vr.set_transform(h, &p.transform());
+}
+
 /// Where the controller action manifest and default bindings are written.
 pub fn input_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -421,6 +455,26 @@ async fn session(
                 Ok(HostMsg::Error(e)) => bail!("Mac: {e}"),
                 Ok(HostMsg::SelectSession { index }) => {
                     if events.send(NetEvent::SelectSession(index)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
+                Ok(HostMsg::PointerLeft { display, x, y }) => {
+                    if events.send(NetEvent::PointerLeft(display, x, y)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
+                Ok(HostMsg::PointerDelta { dx, dy }) => {
+                    if events.send(NetEvent::PointerDelta(dx, dy)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
+                Ok(HostMsg::PointerClick { down }) => {
+                    if events.send(NetEvent::PointerClick(down)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
+                Ok(HostMsg::PointerBack) => {
+                    if events.send(NetEvent::PointerBack).is_err() {
                         return Ok(Stop::Quit);
                     }
                 }
@@ -1749,6 +1803,17 @@ fn show(
     // Last time anything was happening; while idle (no screens, nothing pointed at or held)
     // the loop wakes far less often, to save battery.
     let mut lively = Instant::now();
+    // Mouse into VR: the dot, and taps it made on the menu.
+    let dot_overlay = vr.create_overlay("frame-mac-display.dot", "Mac mouse in VR")?;
+    vr.set_width(dot_overlay, DOT_W_M)?;
+    vr.set_raw_once(
+        dot_overlay,
+        &mut crate::art::dot_image(),
+        crate::art::DOT_PX,
+        crate::art::DOT_PX,
+    )?;
+    let mut dot: Option<Dot> = None;
+    let mut dot_taps: Vec<Hit> = Vec::new();
     // Trigger holds per hand (left, right): since when, and whether it began on empty space.
     let mut summon: [Option<(Instant, bool)>; 2] = [None, None];
     if let Some(a) = direct {
@@ -1788,6 +1853,85 @@ fn show(
                 match ev {
                     NetEvent::SelectSession(p) => mac_pick = Some(p),
                     NetEvent::HeadsetOnly(on) => headset_only = on,
+                    NetEvent::PointerLeft(display, x, y) => {
+                        // start just outside the edge it left by
+                        let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+                        if let Some(s) = screens.iter().find(|s| s.info.id == display) {
+                            let p = s.place;
+                            let r = p.rotation();
+                            let local = [(x - 0.5) * p.width_m, (0.5 - y) * p.height_m(), 0.0];
+                            let at: [f32; 3] = [0, 1, 2].map(|i| {
+                                p.pos[i] + (0..3).map(|k| r[i][k] * local[k]).sum::<f32>()
+                            });
+                            let v = [0, 1, 2].map(|i| at[i] - eye[i]);
+                            let mut d = Dot {
+                                yaw: v[0].atan2(v[2]),
+                                pitch: v[1].atan2(v[0].hypot(v[2])),
+                                depth: (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.4),
+                            };
+                            let nudge = 0.04;
+                            if x < 0.05 {
+                                d.yaw += nudge;
+                            } else if x > 0.95 {
+                                d.yaw -= nudge;
+                            }
+                            if y < 0.05 {
+                                d.pitch += nudge;
+                            } else if y > 0.95 {
+                                d.pitch -= nudge;
+                            }
+                            info!("Mac mouse out into VR");
+                            place_dot(&vr, dot_overlay, &d, eye);
+                            let _ = vr.show(dot_overlay);
+                            dot = Some(d);
+                        }
+                    }
+                    NetEvent::PointerDelta(dx, dy) => {
+                        if let Some(d) = &mut dot {
+                            lively = Instant::now();
+                            d.yaw -= dx * DOT_PER_POINT;
+                            d.pitch = (d.pitch - dy * DOT_PER_POINT).clamp(-1.3, 1.3);
+                            let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+                            place_dot(&vr, dot_overlay, d, eye);
+                            // reached a screen: the Mac's cursor comes back there
+                            let dir = d.dir();
+                            let hit = screens
+                                .iter()
+                                .filter(|_| !hidden)
+                                .filter_map(|s| {
+                                    vr.intersect(s.overlay, eye, dir)
+                                        .map(|(uv, dist)| (s.info.id, uv, dist))
+                                })
+                                .min_by(|a, b| a.2.total_cmp(&b.2));
+                            if let Some((display, uv, _)) = hit {
+                                let _ = ctl.send(ClientMsg::PointerEnter {
+                                    display,
+                                    x: uv[0],
+                                    y: 1.0 - uv[1],
+                                });
+                                vr.hide(dot_overlay);
+                                dot = None;
+                            }
+                        }
+                    }
+                    NetEvent::PointerClick(down) => {
+                        if let Some(d) = &dot
+                            && down
+                        {
+                            let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+                            if let Some(h) = vr
+                                .intersect(menu.overlay, eye, d.dir())
+                                .and_then(|(uv, _)| menu.hit_at(uv))
+                            {
+                                menu_focus = Instant::now() + Duration::from_secs(2);
+                                dot_taps.push(h);
+                            }
+                        }
+                    }
+                    NetEvent::PointerBack => {
+                        vr.hide(dot_overlay);
+                        dot = None;
+                    }
                     NetEvent::Connected(h) => {
                         sent_sessions = None;
                         host = h;
@@ -1915,6 +2059,8 @@ fn show(
                             conn = Conn::Connecting(h.clone());
                         }
                         headset_only = false;
+                        vr.hide(dot_overlay);
+                        dot = None;
                         if why == "disconnected" {
                             conn = Conn::Idle;
                             mac_settings = None;
@@ -2136,7 +2282,9 @@ fn show(
                 }
                 _ => {}
             }
-            for ev in menu.handle(&vr) {
+            let mut menu_events = menu.handle(&vr);
+            menu_events.extend(dot_taps.drain(..).map(MenuEvent::Tap));
+            for ev in menu_events {
                 match ev {
                     MenuEvent::Moved => {
                         layouts.menu = Some(menu.place);
@@ -2193,6 +2341,15 @@ fn show(
                             };
                             info!("Mac setting: {change:?}");
                             let _ = ctl.send(ClientMsg::ChangeSetting(change));
+                        }
+                    }
+                    MenuEvent::Tap(Hit::MouseEscape) => {
+                        if let Some(m) = &mut mac_settings {
+                            m.mouse_escape = !m.mouse_escape;
+                            info!("mouse into VR: {}", m.mouse_escape);
+                            let _ = ctl.send(ClientMsg::ChangeSetting(
+                                proto::SettingChange::MouseEscape(m.mouse_escape),
+                            ));
                         }
                     }
                     MenuEvent::Tap(Hit::Bars) => {
@@ -2545,6 +2702,7 @@ fn show(
     vr.destroy_overlay(stash);
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);
+    vr.destroy_overlay(dot_overlay);
     if dirty_since.is_some() {
         layouts.save();
     }

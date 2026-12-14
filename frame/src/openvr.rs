@@ -368,6 +368,27 @@ impl Vr {
         }
     }
 
+    /// Where a ray from `from` along `dir` (room space) hits an overlay: its texture
+    /// coordinates (v from the bottom, like laser events) and distance.
+    pub fn intersect(
+        &self,
+        h: OverlayHandle,
+        from: [f32; 3],
+        dir: [f32; 3],
+    ) -> Option<([f32; 2], f32)> {
+        let mut params = VROverlayIntersectionParams_t {
+            vSource: HmdVector3_t { v: from },
+            vDirection: HmdVector3_t { v: dir },
+            eOrigin: ROOM,
+        };
+        let mut res: VROverlayIntersectionResults_t = unsafe { std::mem::zeroed() };
+        call!(
+            self.overlay,
+            ComputeOverlayIntersection(h, &mut params, &mut res)
+        )
+        .then_some((res.vUVs.v, res.fDistance))
+    }
+
     pub fn set_width(&self, h: OverlayHandle, meters: f32) -> Result<()> {
         overlay_err(
             call!(self.overlay, SetOverlayWidthInMeters(h, meters)),

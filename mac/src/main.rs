@@ -10,6 +10,8 @@ mod capture;
 #[cfg(target_os = "macos")]
 mod encode;
 #[cfg(target_os = "macos")]
+mod escape;
+#[cfg(target_os = "macos")]
 mod host;
 #[cfg(target_os = "macos")]
 mod input;
@@ -49,6 +51,7 @@ fn main() -> anyhow::Result<()> {
                 )
             });
         }
+        escape::start(app.settings().mouse_escape);
         let host_app = app.clone();
         std::thread::Builder::new()
             .name("host".into())

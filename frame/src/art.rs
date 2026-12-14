@@ -196,6 +196,15 @@ pub fn digit_sheet() -> Vec<u8> {
 }
 
 /// The icon left behind when all screens are tucked away: click it to bring them back.
+/// The Mac's mouse out in VR ("mouse into VR"): a round dot.
+pub const DOT_PX: u32 = 48;
+
+pub fn dot_image() -> Vec<u8> {
+    let n = DOT_PX as f32;
+    let chips = [(3.0, 3.0, n - 7.0, n - 7.0, (n - 10.0) / 2.0, WHITE)];
+    paint(DOT_PX, DOT_PX, &chips, &[], 3.0, 4.0)
+}
+
 pub const STASH_PX: u32 = 160;
 
 pub fn stash_icon() -> Vec<u8> {
