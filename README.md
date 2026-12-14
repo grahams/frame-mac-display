@@ -7,8 +7,8 @@ anywhere in the room and it stays there.
 Written in Rust: a menu bar app on the Mac (`mac/`) and a SteamVR overlay client on the Frame
 (`frame/`), sharing a wire protocol (`crates/proto`).
 
-> **Status: early development.** Milestone 2: the Frame-side hardware video pipeline.
-> Nothing to install yet.
+> **Status: early development.** The Frame-side video pipeline works (milestone 2); the Mac app
+> is next. Nothing to install yet.
 
 ## How it works
 
@@ -32,15 +32,17 @@ Mac (frame-display-mac)                          Steam Frame (frame-display)
 
 ```bash
 cargo test -p proto                         # protocol tests (any OS)
-cargo run -p frame-display -- selftest      # on the Frame: hardware encode → decode → pixel check
+cargo run -p frame-display -- selftest --gpu --out clip.fmdv   # on the Frame, no VR needed
+cargo run -p frame-display -- play clip.fmdv                   # shows it on a SteamVR overlay
 ```
 
-Measured on the Frame (1080p HEVC): hardware decode **~1.5 ms/frame** median.
+Measured on the Frame (1080p HEVC): hardware decode **~1.5 ms**, zero-copy Vulkan NV12→RGBA
+**~0.7 ms**, steady 90 fps on an overlay. Hardware encode (used only for tests) ~5 ms.
 
 ## Roadmap
 
 1. Scaffold, toolchain ✔
-2. Frame pipeline: V4L2 decode ✔ → Vulkan DMABUF import → SteamVR overlay
+2. Frame pipeline: V4L2 decode → Vulkan DMABUF import → SteamVR overlay ✔
 3. Mac capture + encode + stream (main display)
 4. Virtual displays, placement and persistence, laser input
 5. Eye tracking: gaze-adaptive quality, foveated streaming, gaze-and-pinch

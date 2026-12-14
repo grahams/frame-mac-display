@@ -150,5 +150,8 @@ pub fn run(args: &[String]) -> Result<()> {
         Ok(())
     })();
     vr.destroy_overlay(overlay);
+    // SteamVR keeps resources on our VkDevice: disconnect from it before destroying the device.
+    drop(vr);
+    drop(gpu);
     result
 }
