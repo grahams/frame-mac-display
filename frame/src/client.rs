@@ -25,8 +25,8 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_W_M: f32 = 0.22;
-const BAR_PX: (u32, u32) = (440, 56);
+const BAR_W_M: f32 = 0.24;
+const BAR_PX: (u32, u32) = (440, 72);
 
 enum NetEvent {
     Connected(String),
@@ -257,20 +257,55 @@ struct Screen {
     pointer: (f32, f32),
 }
 
+/// The grab bar, in the app's neobrutalist style: a yellow pill with a thick black outline,
+/// a hard black shadow down-right and grip marks. Same palette as the app icon.
 fn bar_image() -> Vec<u8> {
-    // A frosted pill with a soft edge, like a window handle.
+    const INK: [f32; 3] = [17.0, 17.0, 17.0];
+    const YELLOW: [f32; 3] = [255.0, 214.0, 10.0];
     let (w, h) = (BAR_PX.0 as f32, BAR_PX.1 as f32);
-    let r = h * 0.32;
-    let (cx0, cx1, cy) = (r + 6.0, w - r - 6.0, h / 2.0);
+    let shadow = 8.0;
+    let border = 5.0;
+    // pill: segment from cx0 to cx1 at height cy, radius r (leaving room for the shadow)
+    let r = (h - shadow) / 2.0 - 2.0;
+    let (cx0, cx1, cy) = (r + 2.0, w - shadow - r - 2.0, r + 2.0);
+    let pill =
+        |px: f32, py: f32| ((px - px.clamp(cx0, cx1)).powi(2) + (py - cy).powi(2)).sqrt() - r;
+    let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
     let mut img = vec![0u8; (BAR_PX.0 * BAR_PX.1 * 4) as usize];
     for y in 0..BAR_PX.1 {
         for x in 0..BAR_PX.0 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let qx = px.clamp(cx0, cx1);
-            let d = ((px - qx).powi(2) + (py - cy).powi(2)).sqrt() - r;
-            let a = (0.5 - d).clamp(0.0, 1.0);
+            let d = pill(px, py);
+            let a_shadow = cov(pill(px - shadow, py - shadow));
+            let a_body = cov(d);
+            // inside the body: yellow, black within `border` of the edge, grip marks in the middle
+            let grip = (0..3).any(|i| {
+                let gx = (cx0 + cx1) / 2.0 + (i as f32 - 1.0) * 18.0;
+                (px - gx).abs() < 3.0 && (py - cy).abs() < r * 0.45
+            });
+            let inner = cov(d + border);
+            let mut c = [0.0f32; 3];
+            for k in 0..3 {
+                c[k] = if grip {
+                    INK[k]
+                } else {
+                    INK[k] + (YELLOW[k] - INK[k]) * inner
+                };
+            }
+            let a = a_body + a_shadow * (1.0 - a_body);
             let o = ((y * BAR_PX.0 + x) * 4) as usize;
-            img[o..o + 4].copy_from_slice(&[236, 238, 245, (a * 215.0) as u8]);
+            // premultiply-free blend: body over shadow (both opaque colours)
+            let rgb = if a > 0.0 {
+                [0, 1, 2].map(|k| (c[k] * a_body + INK[k] * a_shadow * (1.0 - a_body)) / a)
+            } else {
+                [0.0; 3]
+            };
+            img[o..o + 4].copy_from_slice(&[
+                rgb[0] as u8,
+                rgb[1] as u8,
+                rgb[2] as u8,
+                (a * 255.0) as u8,
+            ]);
         }
     }
     img
@@ -615,7 +650,32 @@ fn show(
 /// Debug aid: write an RGBA frame as a binary PPM.
 fn save_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-    out.extend(rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
+    out.extend(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]]),
+    );
     std::fs::write(path, out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bar_image_is_opaque_in_the_middle() {
+        let img = super::bar_image();
+        let (w, h) = super::BAR_PX;
+        let mid = (((h / 2) * w + w / 4) * 4) as usize;
+        assert_eq!(img[mid + 3], 255);
+        assert_eq!(img[3], 0); // top-left corner is transparent
+        if let Ok(p) = std::env::var("BAR_PPM") {
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in img.as_chunks::<4>().0 {
+                let a = px[3] as u32;
+                out.extend([0, 1, 2].map(|k| ((px[k] as u32 * a + 236 * (255 - a)) / 255) as u8));
+            }
+            std::fs::write(p, out).unwrap();
+        }
+    }
 }
