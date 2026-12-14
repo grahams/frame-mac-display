@@ -36,9 +36,13 @@ cd frame-display-v*-steam-frame
 ./packaging/frame/install.sh
 ```
 
-Everything goes into your home folder; the system isn't touched. To start it, open the SteamVR
-dashboard, click **+**, then **Frame Display**. It finds the Mac on your network by itself. Click
-the entry again to stop it.
+Everything goes into your home folder; the system isn't touched.
+
+**There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts, finds the Mac
+on your network and shows your screens. On the Mac, tick **Open at Login** in the menu so its side
+is always there too. To put the screens away, open the SteamVR dashboard, click **+**, then
+**Frame Display**. Click it again to bring them back. They return by themselves the next time
+SteamVR starts.
 
 - **Steam library entry (optional):** stop Steam first, then run
   `python3 ~/.local/share/frame-mac-display/steam_shortcut.py` (`--remove` takes it out again).

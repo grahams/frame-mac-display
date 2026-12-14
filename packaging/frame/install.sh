@@ -3,7 +3,7 @@
 #   ./packaging/frame/install.sh              build (if needed) and install
 #   ./packaging/frame/install.sh --uninstall  remove it (keeps your saved screen layout)
 #   ./packaging/frame/install.sh --uninstall --purge   ...and the layout too
-# It then appears in the SteamVR dashboard's "+" menu as "Frame Display".
+# It then starts with SteamVR; the dashboard's "+" menu entry "Frame Display" closes/reopens it.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 data="$HOME/.local/share/frame-mac-display"
@@ -19,7 +19,7 @@ say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
     say "Removing Frame Display"
-    systemctl --user stop "$unit" 2>/dev/null || true
+    systemctl --user disable --now "$unit" 2>/dev/null || true
     rm -f "$unit_dir/$unit" "$apps/frame-display.desktop"
     for size in 48 128 256 512; do rm -f "$icons/${size}x${size}/apps/frame-display.png"; done
     systemctl --user daemon-reload
@@ -75,13 +75,19 @@ say "Service (started from the dashboard entry; runs outside Steam)"
 mkdir -p "$unit_dir"
 sed "s|@BINARY@|$bin|" "$repo/packaging/frame/$unit" > "$unit_dir/$unit"
 systemctl --user daemon-reload
-$was_running && systemctl --user start "$unit"
+# start with SteamVR from now on (like the perf overlay), and now if SteamVR is running
+systemctl --user enable "$unit" 2>/dev/null
+if $was_running || systemctl --user is-active --quiet steamvr.service; then
+    systemctl --user start "$unit"
+fi
 
 cat <<EOF
 
 Frame Display is installed.
-  * In VR: open the dashboard, press +, pick "Frame Display". Pick it again to close the screens.
-  * On the Mac: run Frame Display (menu bar). The headset finds it by itself.
+  * It starts by itself whenever SteamVR starts: your screens appear once the Mac is found.
+  * On the Mac: run Frame Display (menu bar) and tick "Open at Login" so it's always there.
+  * To close the screens: SteamVR dashboard, press +, pick "Frame Display" (pick it again to
+    bring them back). They come back by themselves next time SteamVR starts.
   * Move a screen: drag the lavender grip under it, or the aqua button to turn it in place (twist your wrist to turn or tilt it; it snaps edge to edge, level and at the same depth as its neighbours). − and + resize, hold the blue button to move all screens together (double-tap it to line them up), the eye keeps control bars showing or lets them fade until you point at a screen, the lavender tray tucks every screen away behind a small icon (click it to bring them back, around wherever you are now), the orchid one curves a screen (flat → slight → medium → strong), the peach one turns a display to portrait or back, the green one adds a display, × (tap twice) removes one.
   * Logs: journalctl --user -u frame-display
   * Remove: $repo/packaging/frame/install.sh --uninstall
