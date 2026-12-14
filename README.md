@@ -55,7 +55,8 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
 ## Using it
 
-**The menu in VR** opens in front of you when the app starts. Drag its header (the grip dots)
+**The menu in VR** opens in front of you when the app starts; once you connect, it moves to
+where you left it in that session. Drag its header (the grip dots)
 to move it; the × next to Connect turns the app off (start it again from the dashboard's + menu,
 or it starts with SteamVR next time). It opens while you point at it and folds down to one line
 when you point away. Lost it? Dashboard → **+** → **Frame Display** brings it in front of you.

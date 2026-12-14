@@ -1827,6 +1827,11 @@ fn show(
                         sent_sessions = None;
                         host = h;
                         conn = Conn::Connected(host.clone());
+                        // the menu goes where it was left in this session
+                        if let Some(p) = layouts.active.and_then(|i| layouts.sessions[i].menu) {
+                            menu.place = p;
+                            let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+                        }
                         sel_host = Some(host.clone());
                         layouts.last_host = Some(host.clone());
                         layouts.save();

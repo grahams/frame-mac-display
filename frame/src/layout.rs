@@ -484,6 +484,9 @@ pub struct Session {
     /// Arranged by a preset (kept arranged as screens come and go), or by hand.
     #[serde(default)]
     pub preset: Option<Preset>,
+    /// Where the menu was left in this session (it goes there once connected).
+    #[serde(default)]
+    pub menu: Option<Placement>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -613,6 +616,7 @@ impl Layouts {
         if let Some(i) = self.active {
             self.sessions[i].screens = self.screens.clone();
             self.sessions[i].preset = self.preset;
+            self.sessions[i].menu = self.menu;
         }
     }
 
@@ -622,6 +626,9 @@ impl Layouts {
         self.active = Some(i);
         self.screens = self.sessions[i].screens.clone();
         self.preset = self.sessions[i].preset;
+        if self.sessions[i].menu.is_some() {
+            self.menu = self.sessions[i].menu;
+        }
         self.sessions[i].last_used = now_secs();
     }
 

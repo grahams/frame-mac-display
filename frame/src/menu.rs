@@ -762,7 +762,6 @@ impl Menu {
         ];
         let mut p = Placement::new(pos, MENU_W_M);
         p.face(eye);
-        p.pitch = 0.35; // tipped back a little, like a lectern
         p
     }
 
