@@ -147,7 +147,7 @@ Logs:
 **Releases are automatic:** every push to `main` builds the `.dmg` and the Frame installer and
 publishes them as a GitHub release. The version is the one in `Cargo.toml` if it hasn't been
 released yet, otherwise the next patch number (0.4.0, 0.4.1, …); set a new version there to
-start a new series. Put `[skip release]` in a commit message to push without releasing.
+start a new series. Put `[skip release]` in a commit's first line to push without releasing.
 
 ## License
 

@@ -5,7 +5,7 @@ name: Release
 # Version: the one in Cargo.toml if it hasn't been released yet, else the next patch number
 # after the newest release with the same major.minor (0.4.0, 0.4.1, 0.4.2…). To start a new
 # series, set the new version in Cargo.toml. Bump PROTOCOL_VERSION too if the messages changed.
-# Put [skip release] in the commit message to push without releasing.
+# Put [skip release] in the commit's first line to push without releasing.
 on:
   push:
     branches: [main]
@@ -20,7 +20,6 @@ concurrency:
 
 jobs:
   version:
-    if: ${{ !contains(github.event.head_commit.message, '[skip release]') }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -30,6 +29,10 @@ jobs:
           fetch-depth: 0
       - id: v
         run: |
+          if git log -1 --format=%s | grep -qF '[skip release]'; then
+            echo "Skipped: [skip release] in the commit's first line"
+            exit 0
+          fi
           base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if ! git rev-parse -q --verify "refs/tags/v$base" >/dev/null; then
             v=$base
@@ -44,6 +47,7 @@ jobs:
   frame:
     name: Steam Frame installer (linux arm64)
     needs: version
+    if: needs.version.outputs.version != ''
     runs-on: ubuntu-24.04-arm
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -75,6 +79,7 @@ jobs:
   mac:
     name: Mac app (universal)
     needs: version
+    if: needs.version.outputs.version != ''
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -101,6 +106,7 @@ jobs:
 
   release:
     needs: [version, frame, mac]
+    if: needs.version.outputs.version != ''
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
