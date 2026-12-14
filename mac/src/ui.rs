@@ -45,6 +45,14 @@ define_class!(
     }
 
     impl MenuController {
+        #[unsafe(method(selectSession:))]
+        fn select_session(&self, sender: &NSMenuItem) {
+            let t = sender.tag();
+            let app = &self.ivars().app;
+            *app.pick.lock().unwrap() = Some((t >= 0).then_some(t as u32));
+            app.picked.notify_one();
+        }
+
         #[unsafe(method(togglePower:))]
         fn toggle_power(&self, _sender: &NSMenuItem) {
             let on = !self.ivars().app.settings().enabled;
@@ -209,6 +217,30 @@ impl MenuController {
                 for d in &st.displays {
                     self.info(menu, &format!("    {d}"));
                 }
+                if st.headset_only {
+                    self.info(menu, "Headset only: the Mac's screens are off");
+                }
+                if !st.sessions.is_empty() {
+                    let mut items: Vec<_> = st
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            self.item(
+                                n,
+                                Some(sel!(selectSession:)),
+                                i as isize,
+                                st.active_session == Some(i as u32),
+                            )
+                        })
+                        .collect();
+                    items.push(self.item("New Session", Some(sel!(selectSession:)), -1, false));
+                    let active = st
+                        .active_session
+                        .and_then(|i| st.sessions.get(i as usize))
+                        .map_or("none".to_string(), |n| n.clone());
+                    self.submenu(menu, &format!("Session: {active}"), items);
+                }
             }
         }
         if let Some(e) = &st.error {
@@ -220,7 +252,7 @@ impl MenuController {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         menu.addItem(&self.item(
-            "Show Mac Display in Headset",
+            "Show Mac Display in Headset (Mac screens off)",
             Some(sel!(toggleMirror:)),
             0,
             s.mirror_main,
@@ -301,6 +333,26 @@ fn status_icon() -> Option<Retained<NSImage>> {
     Some(img)
 }
 
+thread_local! {
+    /// The menu bar item (main thread only), for the headset-only mark.
+    static STATUS_ITEM: std::cell::OnceCell<Retained<NSStatusItem>> = const { std::cell::OnceCell::new() };
+}
+
+/// Show or clear the "Headset only" mark next to the menu bar icon (from any thread). It is
+/// visible in the headset, since the Mac's display is shown there.
+pub fn indicate_headset_only(on: bool) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        STATUS_ITEM.with(|c| {
+            if let Some(button) = c.get().and_then(|i| i.button(mtm)) {
+                button.setTitle(&NSString::from_str(if on { " Headset only" } else { "" }));
+            }
+        });
+    });
+}
+
 /// Run the menu bar app on the main thread (never returns).
 pub fn run(app: Arc<App>, show_menu: bool) {
     let mtm = MainThreadMarker::new().expect("UI must run on the main thread");
@@ -322,6 +374,9 @@ pub fn run(app: Arc<App>, show_menu: bool) {
         let on = app.settings().enabled;
         let controller = MenuController::new(app, mtm);
         let _ = controller.ivars().item.set(item.clone());
+        STATUS_ITEM.with(|c| {
+            let _ = c.set(item.clone());
+        });
         controller.show_power(on);
         let menu = NSMenu::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));

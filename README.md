@@ -53,15 +53,19 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
 ## Using it
 
-**The menu in VR** floats where you left it. Drag its header to move it, and tap the header to
-fold it down to one line. Hold the trigger while pointing at empty space and the menu comes to
-where you point (not while a game is running).
+**The menu in VR** floats where you left it. Drag its header (the grip dots) to move it. It
+opens while you point at it and folds down to one line when you point away. Hold the trigger
+while pointing at empty space and the menu comes to where you point; press either thumbstick in
+to bring the screens to you (neither while a game is running). Both are SteamVR input actions
+of their own, so they can be rebound in SteamVR's controller settings.
 - **Computer:** the Macs found on your network.
 - **Session:** a saved setup: where every screen goes, plus how many virtual displays the Mac
   has and which are portrait. Pick one, or **New session**, then **Connect**. Tapping another
   session while connected switches to it. × deletes a session (tap twice).
-- **Bring screens to me:** every screen comes back in a row in front of you, if any got lost.
-  Pressing in either thumbstick does the same (not while a game is running).
+- **Bring screens to me:** every screen comes back in front of you, if any got lost.
+- **Presets:** Wrap around, Flat wall, Two rows, Side stacks, Overhead. Each adapts to how many
+  screens you have, with the Mac's display in the middle. While a preset is on, adding or
+  removing a screen re-arranges them; moving one yourself switches back to arranging by hand.
 - **Settings:**
   - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
   - *Headset:* control bars fading or always shown, theme, holding the trigger for the menu,
@@ -70,7 +74,15 @@ where you point (not while a game is running).
   headset's own preference, otherwise the time of day (dark from 7 pm to 7 am). Or pick
   *Light* or *Dark*.
 
+**Headset only:** while **Show Mac Display in Headset** is on and the headset is connected,
+the Mac's own screens go dark: external monitors and Sidecar are disconnected as if unplugged,
+and the built-in screen is blacked out (it's the one you see in the headset). The menu bar shows
+"Headset only". Everything comes back when the headset disconnects, the option is turned off,
+or the app quits.
+
 **Mac menu bar:**
+- **Session:** switch the headset to another of its saved sessions, or start a new one (while
+  connected).
 - **Turn Off / Turn On:** while off, the Mac doesn't show up on the network and the headset
   can't connect (the menu bar icon is dimmed). It stays off until you turn it back on.
 - **Show Mac Display in Headset:** mirrors the Mac's own screen.

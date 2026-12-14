@@ -270,86 +270,178 @@ pub fn arrange_row(
         .collect()
 }
 
-/// Snap a dragged screen to a screen it touches: once an edge comes within 6 cm of a
-/// neighbour's, the edges meet (1 cm apart, same depth, same curve). Side by side, tops,
-/// centres or bottoms also click level when they are within 6 cm of it, and stacked, centres
-/// or sides line up the same way; further off, it slides freely along the edge. None when not
-/// touching: the screen stays exactly where it is held.
-pub fn align_to_neighbors(
-    raw: &Placement,
-    others: &[Placement],
-    eye: [f32; 3],
-) -> Option<Placement> {
-    const GAP: f32 = 0.01;
-    const TOUCH: f32 = 0.06;
-    let wrap = |x: f32| {
-        (x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
-    };
-    let polar = |p: &Placement| {
-        let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
-        (dx.atan2(dz), dx.hypot(dz).max(0.2))
-    };
-    // the nearest of the lined-up spots if it is close (`scale` turns it into metres),
-    // else where it is
-    let closest = |cands: &[f32], v: f32, scale: f32| {
-        let c = cands
-            .iter()
-            .copied()
-            .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
-            .unwrap();
-        if (c - v).abs() * scale < TOUCH { c } else { v }
-    };
-    let (a, d) = polar(raw);
-    let h = raw.height_m();
-    let mut best: Option<(f32, Placement)> = None;
-    let mut consider = |err: f32, angle: f32, dist: f32, y: f32, o: &Placement| {
-        if err < TOUCH && best.as_ref().is_none_or(|b| err < b.0) {
-            let mut p = *raw;
-            p.pos = [eye[0] + angle.sin() * dist, y, eye[2] + angle.cos() * dist];
-            p.face(eye);
-            p.pitch = o.pitch;
-            best = Some((err, p));
+/// Ready-made arrangements. Each works for any number of screens; the first screen given (the
+/// Mac's own display, else the lowest number) is the main one and goes in the middle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Preset {
+    /// One curved row, every screen facing you.
+    Wrap,
+    /// One straight wall, all screens facing the same way.
+    Wall,
+    /// Two curved rows, the main screen bottom centre.
+    TwoRows,
+    /// The main screen in front; the others stacked in columns either side.
+    Sides,
+    /// The main screen in front; the others in a row above it, tilted down.
+    Overhead,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 5] = [
+        Preset::Wrap,
+        Preset::Wall,
+        Preset::TwoRows,
+        Preset::Sides,
+        Preset::Overhead,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Wrap => "Wrap around",
+            Preset::Wall => "Flat wall",
+            Preset::TwoRows => "Two rows",
+            Preset::Sides => "Side stacks",
+            Preset::Overhead => "Overhead",
         }
-    };
-    for o in others {
-        let (ob, od) = polar(o);
-        if (d - od).abs() > 0.3 {
-            continue; // much nearer or farther: not touching
+    }
+}
+
+/// Middle-out order for a row: the main screen (0) in the centre, then alternately right and
+/// left. Returns indices left to right.
+fn middle_out(n: usize) -> Vec<usize> {
+    let mut row = std::collections::VecDeque::new();
+    for i in 0..n {
+        if i % 2 == 1 {
+            row.push_back(i); // right
+        } else if i == 0 {
+            row.push_back(0);
+        } else {
+            row.push_front(i); // left
         }
-        let oh = o.height_m();
-        // side by side
-        let v_overlap = raw.pos[1] - h / 2.0 < o.pos[1] + oh / 2.0
-            && raw.pos[1] + h / 2.0 > o.pos[1] - oh / 2.0;
-        if v_overlap {
-            for sgn in [1.0, -1.0] {
-                let t = ob + sgn * (o.width_m / 2.0 + GAP + raw.width_m / 2.0) / od;
-                let err = wrap(t - a).abs() * od;
-                let y = closest(
-                    &[
-                        o.pos[1],
-                        o.pos[1] + oh / 2.0 - h / 2.0,
-                        o.pos[1] - oh / 2.0 + h / 2.0,
-                    ],
-                    raw.pos[1],
-                    1.0,
-                );
-                consider(err, t, od, y, o);
+    }
+    row.into()
+}
+
+/// Arrange `screens` (current placements, main first) as `preset` around the viewer, `dist`
+/// metres away. Sizes, shapes and curves are kept.
+pub fn arrange_preset(
+    preset: Preset,
+    hmd: Option<&HmdMatrix34_t>,
+    screens: &[Placement],
+    dist: f32,
+) -> Vec<Placement> {
+    const GAP: f32 = 0.04;
+    let (eye, fwd) = viewer(hmd);
+    let n = screens.len();
+    let mut out = screens.to_vec();
+    if n == 0 {
+        return out;
+    }
+    // a screen centred `x` metres along an arc at distance `d` (right is +), `y` above the eyes
+    let on_arc = |p: &mut Placement, x: f32, y: f32, d: f32| {
+        let a = fwd - x / d;
+        p.pos = [eye[0] + a.sin() * d, eye[1] + y, eye[2] + a.cos() * d];
+        p.face(eye);
+        // tilt to face the eyes when well above or below them
+        p.pitch = (y / d).atan();
+    };
+    // a row of screens (indices, left to right) centred ahead: their centre offsets
+    let row = |idx: &[usize]| -> Vec<(usize, f32)> {
+        let total: f32 = idx.iter().map(|&i| screens[i].width_m).sum::<f32>()
+            + GAP * idx.len().saturating_sub(1) as f32;
+        let mut x = -total / 2.0;
+        idx.iter()
+            .map(|&i| {
+                let c = x + screens[i].width_m / 2.0;
+                x += screens[i].width_m + GAP;
+                (i, c)
+            })
+            .collect()
+    };
+    let main_h = screens[0].height_m();
+    let base_y = -0.08; // the main screen's centre, a little below the eyes
+    match preset {
+        Preset::Wrap => {
+            for (i, x) in row(&middle_out(n)) {
+                on_arc(&mut out[i], x, base_y, dist);
+                out[i].pitch = 0.0;
             }
         }
-        // stacked
-        let h_overlap = wrap(a - ob).abs() * od < (o.width_m + raw.width_m) / 2.0;
-        if h_overlap {
-            for sgn in [1.0, -1.0] {
-                let y = o.pos[1] + sgn * (oh / 2.0 + GAP + h / 2.0);
-                let err = (raw.pos[1] - y).abs();
-                let side = (o.width_m - raw.width_m) / 2.0 / od;
-                // a measured from the neighbour, so ±180° doesn't split them
-                let t = closest(&[ob, ob + side, ob - side], ob + wrap(a - ob), od);
-                consider(err, t, od, y, o);
+        Preset::Wall => {
+            let (fx, fz) = (fwd.sin(), fwd.cos());
+            let (rx, rz) = (-fz, fx); // to the right
+            for (i, x) in row(&middle_out(n)) {
+                let p = &mut out[i];
+                p.pos = [
+                    eye[0] + fx * dist + rx * x,
+                    eye[1] + base_y,
+                    eye[2] + fz * dist + rz * x,
+                ];
+                p.yaw = (-fx).atan2(-fz);
+                p.pitch = 0.0;
+            }
+        }
+        Preset::TwoRows => {
+            // bottom row: the main screen and every other one after it; top row: the rest
+            let bottom: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
+            let top: Vec<usize> = (0..n).filter(|i| i % 2 == 1).collect();
+            let order = |v: &[usize]| -> Vec<usize> {
+                middle_out(v.len()).into_iter().map(|k| v[k]).collect()
+            };
+            let bottom_h = bottom
+                .iter()
+                .map(|&i| screens[i].height_m())
+                .fold(0.0, f32::max);
+            for (i, x) in row(&order(&bottom)) {
+                on_arc(&mut out[i], x, base_y - 0.1, dist);
+                out[i].pitch = 0.0;
+            }
+            for (i, x) in row(&order(&top)) {
+                let y = base_y - 0.1 + bottom_h / 2.0 + GAP + screens[i].height_m() / 2.0;
+                on_arc(&mut out[i], x, y, dist);
+            }
+        }
+        Preset::Sides => {
+            on_arc(&mut out[0], 0.0, base_y, dist);
+            out[0].pitch = 0.0;
+            // others alternate right and left, stacking upward from the main screen's bottom
+            let mut stacks: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+            for i in 1..n {
+                stacks[(i - 1) % 2].push(i);
+            }
+            for (side, stack) in stacks.iter().enumerate() {
+                let sign = if side == 0 { 1.0 } else { -1.0 };
+                let w = stack
+                    .iter()
+                    .map(|&i| screens[i].width_m)
+                    .fold(0.0, f32::max);
+                let x = sign * (screens[0].width_m / 2.0 + GAP + w / 2.0);
+                let total: f32 = stack.iter().map(|&i| screens[i].height_m()).sum::<f32>()
+                    + GAP * stack.len().saturating_sub(1) as f32;
+                // centred on the main screen's height
+                let mut y = base_y + total / 2.0;
+                for &i in stack {
+                    let h = screens[i].height_m();
+                    on_arc(&mut out[i], x, y - h / 2.0, dist);
+                    y -= h + GAP;
+                }
+            }
+        }
+        Preset::Overhead => {
+            on_arc(&mut out[0], 0.0, base_y, dist);
+            out[0].pitch = 0.0;
+            let rest: Vec<usize> = (1..n).collect();
+            let order: Vec<usize> = middle_out(rest.len())
+                .into_iter()
+                .map(|k| rest[k])
+                .collect();
+            for (i, x) in row(&order) {
+                let y = base_y + main_h / 2.0 + GAP + screens[i].height_m() / 2.0;
+                on_arc(&mut out[i], x, y, dist);
             }
         }
     }
-    best.map(|b| b.1)
+    out
 }
 
 /// Default arrangement: a gentle arc around the viewer, the first screen straight ahead and the
@@ -413,6 +505,9 @@ pub struct Session {
     /// Seconds since 1970, for "most recent first".
     #[serde(default)]
     pub last_used: u64,
+    /// Arranged by a preset (kept arranged as screens come and go), or by hand.
+    #[serde(default)]
+    pub preset: Option<Preset>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -450,6 +545,9 @@ pub struct Layouts {
     /// Holding the trigger at empty space brings the menu (setting).
     #[serde(default = "yes")]
     pub summon: bool,
+    /// The active session's preset (None: arranged by hand).
+    #[serde(default)]
+    pub preset: Option<Preset>,
     /// "auto" (the Mac's, else the headset's, else the time of day), "light" or "dark".
     #[serde(default = "auto")]
     pub theme: String,
@@ -492,6 +590,7 @@ impl Default for Layouts {
             menu: None,
             summon: true,
             theme: auto(),
+            preset: None,
         }
     }
 }
@@ -545,6 +644,7 @@ impl Layouts {
     fn store_active(&mut self) {
         if let Some(i) = self.active {
             self.sessions[i].screens = self.screens.clone();
+            self.sessions[i].preset = self.preset;
         }
     }
 
@@ -553,6 +653,7 @@ impl Layouts {
         self.store_active();
         self.active = Some(i);
         self.screens = self.sessions[i].screens.clone();
+        self.preset = self.sessions[i].preset;
         self.sessions[i].last_used = now_secs();
     }
 
@@ -670,6 +771,35 @@ mod tests {
     }
 
     #[test]
+    fn presets_place_every_screen_apart() {
+        for n in 1..=7 {
+            let screens: Vec<Placement> = (0..n)
+                .map(|_| {
+                    let mut p = Placement::new([0.0, 1.3, -1.2], 0.6);
+                    p.aspect = 16.0 / 9.0;
+                    p
+                })
+                .collect();
+            for preset in Preset::ALL {
+                let out = arrange_preset(preset, None, &screens, 1.2);
+                assert_eq!(out.len(), n);
+                for i in 0..n {
+                    for j in i + 1..n {
+                        let d: f32 = (0..3)
+                            .map(|k| (out[i].pos[k] - out[j].pos[k]).powi(2))
+                            .sum::<f32>()
+                            .sqrt();
+                        assert!(
+                            d > 0.3,
+                            "{preset:?} with {n}: screens {i} and {j} overlap ({d})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sessions_keep_their_own_screens() {
         let mut l = Layouts::default();
         l.screens
@@ -716,43 +846,6 @@ mod tests {
             p.step_size(true);
         }
         assert!(p.width_m <= 4.0);
-    }
-
-    #[test]
-    fn aligns_only_when_touching() {
-        let eye = [0.0, 1.4, 0.0];
-        let mut a = Placement::new([0.0, 1.3, -1.2], 1.0);
-        a.aspect = 16.0 / 9.0;
-        a.face(eye);
-        let at = |ang: f32, dist: f32, y: f32| {
-            let mut p = Placement::new([ang.sin() * dist, y, ang.cos() * dist], 1.0);
-            p.aspect = 16.0 / 9.0;
-            p.face(eye);
-            p.yaw += 0.04;
-            p
-        };
-        let edge = std::f32::consts::PI - (0.5 + 0.01 + 0.5) / 1.2;
-        // nearly touching on the right, a bit deeper and higher: lines up exactly
-        let p =
-            align_to_neighbors(&at(edge + 0.03 / 1.2, 1.28, 1.33), &[a], eye).expect("touching");
-        assert!((p.pos[0].hypot(p.pos[2]) - 1.2).abs() < 1e-4);
-        assert!((p.pos[1] - 1.3).abs() < 1e-5);
-        assert!((p.pos[0].atan2(p.pos[2]) - edge).abs() < 1e-4);
-        // 20 cm away: left alone
-        assert!(align_to_neighbors(&at(edge + 0.2 / 1.2, 1.2, 1.3), &[a], eye).is_none());
-        // just above it: stacks with centres lined up
-        let above = align_to_neighbors(
-            &at(std::f32::consts::PI + 0.02, 1.25, 1.3 + 0.5625 + 0.06),
-            &[a],
-            eye,
-        )
-        .expect("stacked");
-        assert!((above.pos[1] - (1.3 + 0.5625 + 0.01)).abs() < 1e-4);
-        // touching on the right but 15 cm lower: edges meet, the height is left alone
-        let low = align_to_neighbors(&at(edge, 1.2, 1.15), &[a], eye).expect("touching");
-        assert!((low.pos[1] - 1.15).abs() < 1e-5);
-        assert!((low.pos[0].atan2(low.pos[2]) - edge).abs() < 1e-4);
-        assert!((above.pos[0].atan2(above.pos[2]).abs() - std::f32::consts::PI).abs() < 1e-4);
     }
 
     #[test]

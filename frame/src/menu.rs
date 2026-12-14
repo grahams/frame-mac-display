@@ -1,6 +1,6 @@
 //! The floating menu: pick a computer and a session (or start a new one), connect and
-//! disconnect. Drag its header to park it anywhere; tap the header to fold it down to one
-//! line.
+//! disconnect. Drag its header (the grip dots) to park it anywhere. It opens while the laser
+//! is on it and folds down to one line when you point away.
 //!
 //! The panel is one raw image, redrawn only when what it shows changes (raw uploads are costly
 //! for the compositor) and at most a few times a second.
@@ -126,6 +126,10 @@ pub struct View {
     pub armed_delete: Option<usize>,
     /// The settings page instead of the main one.
     pub settings: bool,
+    /// The presets page.
+    pub presets: bool,
+    /// The preset in use (index into `layout::Preset::ALL`), None: arranged by hand.
+    pub preset: Option<usize>,
     /// The Mac's settings (while connected).
     pub mac: Option<HostSettings>,
     pub bars_pinned: bool,
@@ -134,6 +138,8 @@ pub struct View {
     pub autostart: Option<bool>,
     /// Drawn dark (also makes the panel redraw when it flips).
     pub dark: bool,
+    /// The Mac's own screens are dark (its display is in the headset).
+    pub headset_only: bool,
     /// The theme setting as shown ("Auto (dark)", "Light"…).
     pub theme: String,
 }
@@ -161,6 +167,10 @@ pub enum Hit {
     Summon,
     Autostart,
     Theme,
+    /// Open the presets page; pick one (index into `layout::Preset::ALL`); arrange by hand.
+    Presets,
+    Preset(usize),
+    PresetOff,
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -174,6 +184,7 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let mut chips: Vec<Chip> = Vec::new();
     let mut labels: Vec<(f32, f32, String, f32, [f32; 3])> = Vec::new(); // x, baseline, text, px, colour
     let mut y = PAD;
+    let mut segs: Vec<art::Seg> = Vec::new();
 
     // header: title (or, folded, where you are), and a fold mark
     let status = match &v.conn {
@@ -217,17 +228,19 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         30.0,
         INK,
     ));
-    labels.push((
-        inner.1 - 46.0,
-        y + HEADER_H / 2.0 + 11.0,
-        if v.collapsed { "+" } else { "–" }.into(),
-        34.0,
-        INK,
-    ));
+    // grip: six dots, "drag me"
+    let cy = y + HEADER_H / 2.0;
+    for gx in [inner.1 - 50.0, inner.1 - 34.0] {
+        for gy in [cy - 13.0, cy, cy + 13.0] {
+            segs.push((gx, gy, gx, gy, 4.0));
+        }
+    }
     hits.push(((inner.0, y, inner.1, y + HEADER_H), Hit::Header));
     y += HEADER_H + 22.0;
 
-    if !v.collapsed && v.settings {
+    if !v.collapsed && v.presets {
+        presets_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed && v.settings {
         settings_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
     } else if !v.collapsed {
         let section = |labels: &mut Vec<_>, y: &mut f32, s: &str| {
@@ -342,6 +355,17 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         );
         labels.push((inner.0 + 20.0, y + 39.0, "+  New session".into(), 26.0, INK));
         y += ROW_H + ROW_GAP + 14.0;
+        // presets
+        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
+        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::Presets));
+        labels.push((inner.0 + 20.0, y + 39.0, "Presets".into(), 26.0, INK));
+        let cur = v
+            .preset
+            .map_or("By hand", |i| crate::layout::Preset::ALL[i].name());
+        let cw = text.width(cur, 20.0);
+        labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
+        labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
+        y += ROW_H + ROW_GAP;
         // settings
         chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
         hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::Settings));
@@ -361,6 +385,11 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
                 SKY,
             ),
             Conn::Connecting(h) => (format!("Connecting to {h}…"), "Cancel", PINK),
+            Conn::Connected(h) if v.headset_only => (
+                format!("Headset only: {h}'s screens are off."),
+                "Disconnect",
+                PINK,
+            ),
             Conn::Connected(h) => (format!("Connected to {h}."), "Disconnect", PINK),
             Conn::Retrying(h, why) => (format!("Can't reach {h}: {why}"), "Cancel", PINK),
         };
@@ -411,7 +440,7 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         CARD,
     )];
     all.extend(chips);
-    let mut img = art::paint(MENU_W_PX, h_px, &all, &[], 6.0, border);
+    let mut img = art::paint(MENU_W_PX, h_px, &all, &segs, 6.0, border);
     for (x, base, s, px, col) in labels {
         // black and grey text follow the theme of what they sit on (pastels keep black)
         let under = art::fill_at(&all[1..], x + 2.0, base - px * 0.3);
@@ -428,6 +457,77 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
 }
 
 type Label = (f32, f32, String, f32, [f32; 3]);
+
+/// The presets page: ready-made arrangements, kept as screens are added and removed.
+fn presets_page(
+    text: &Text,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "PRESETS".into(), 20.0, GREY));
+    *y += 36.0;
+    let rows = crate::layout::Preset::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name(), v.preset == Some(i), Hit::Preset(i)))
+        .chain([("By hand", v.preset.is_none(), Hit::PresetOff)]);
+    for (name, on, hit) in rows {
+        chips.push((
+            inner.0,
+            *y,
+            inner.1,
+            *y + ROW_H,
+            14.0,
+            if on { MINT } else { WHITE },
+        ));
+        hits.push(((inner.0, *y, inner.1, *y + ROW_H), hit));
+        labels.push((inner.0 + 20.0, *y + 38.0, name.into(), 24.0, INK));
+        if on {
+            let w = text.width("On", 22.0);
+            labels.push((inner.1 - 20.0 - w, *y + 37.0, "On".into(), 22.0, INK));
+        }
+        *y += ROW_H + ROW_GAP;
+    }
+    labels.push((
+        inner.0 + 6.0,
+        *y + 22.0,
+        text.fit(
+            "Adding or removing screens re-arranges them.",
+            19.0,
+            inner.1 - inner.0 - 12.0,
+        ),
+        19.0,
+        GREY,
+    ));
+    labels.push((
+        inner.0 + 6.0,
+        *y + 46.0,
+        text.fit(
+            "Moving a screen yourself switches to By hand.",
+            19.0,
+            inner.1 - inner.0 - 12.0,
+        ),
+        19.0,
+        GREY,
+    ));
+    *y += 70.0;
+    let bh = 74.0;
+    chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
+    hits.push(((inner.0, *y, inner.1, *y + bh), Hit::Back));
+    let bw = text.width("Back", 32.0);
+    labels.push((
+        (inner.0 + inner.1) / 2.0 - bw / 2.0,
+        *y + 49.0,
+        "Back".into(),
+        32.0,
+        INK,
+    ));
+    *y += bh + 6.0;
+}
 
 /// The settings page: the Mac's (while connected) and the headset's.
 fn settings_page(
@@ -616,7 +716,6 @@ struct MenuDrag {
     device: u32,
     rot: Mat3,
     offset: [f32; 3],
-    t0: Instant,
     start: [f32; 3],
     moved: bool,
 }
@@ -625,8 +724,6 @@ struct MenuDrag {
 #[derive(Debug, PartialEq)]
 pub enum MenuEvent {
     Tap(Hit),
-    /// Header tapped (not dragged): fold or unfold.
-    Fold,
     /// Moved: save where it is.
     Moved,
 }
@@ -726,7 +823,6 @@ impl Menu {
                                 device: dev,
                                 rot,
                                 offset,
-                                t0: Instant::now(),
                                 start: self.place.pos,
                                 moved: false,
                             });
@@ -737,12 +833,9 @@ impl Menu {
                 }
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                 && let Some(d) = self.drag.take()
+                && d.moved
             {
-                out.push(if d.moved || d.t0.elapsed() > Duration::from_millis(400) {
-                    MenuEvent::Moved
-                } else {
-                    MenuEvent::Fold
-                });
+                out.push(MenuEvent::Moved);
             }
         }
         if let Some(d) = &mut self.drag
@@ -786,6 +879,8 @@ mod tests {
             collapsed: false,
             armed_delete: None,
             settings: false,
+            presets: false,
+            preset: Some(0),
             mac: Some(HostSettings {
                 mirror: true,
                 virtual_count: 2,
@@ -802,6 +897,7 @@ mod tests {
             summon: true,
             autostart: Some(true),
             dark: false,
+            headset_only: true,
             theme: "Auto (light)".into(),
         }
     }
@@ -838,7 +934,7 @@ mod tests {
             v2.conn = Conn::Idle;
             v2.hosts.clear();
             let mut v3 = view();
-            v3.settings = true;
+            v3.presets = true;
             for (k, vv) in [view(), v2, v3.clone(), view(), v3].iter().enumerate() {
                 art::set_dark(k >= 3);
                 let (img, h, _) = render(&t, vv);

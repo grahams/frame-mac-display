@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "frame-display"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "frame-display-mac"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "proto",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "postcard",

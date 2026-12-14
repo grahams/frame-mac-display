@@ -1,0 +1,22 @@
+{
+  "default_bindings": [
+    { "controller_type": "frame_controller", "binding_url": "bindings_frame_controller.json" },
+    { "controller_type": "knuckles", "binding_url": "bindings_knuckles.json" },
+    { "controller_type": "vive_controller", "binding_url": "bindings_vive_controller.json" }
+  ],
+  "actions": [
+    { "name": "/actions/main/in/bring", "type": "boolean", "requirement": "optional" },
+    { "name": "/actions/main/in/menu", "type": "boolean", "requirement": "optional" }
+  ],
+  "action_sets": [
+    { "name": "/actions/main", "usage": "leftright" }
+  ],
+  "localization": [
+    {
+      "language_tag": "en_US",
+      "/actions/main": "Frame Display",
+      "/actions/main/in/bring": "Bring screens to me",
+      "/actions/main/in/menu": "Menu to where you point (hold)"
+    }
+  ]
+}

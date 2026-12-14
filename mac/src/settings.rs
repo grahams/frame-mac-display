@@ -277,6 +277,11 @@ pub struct Status {
     pub fps: f32,
     pub mbps: f32,
     pub error: Option<String>,
+    /// The headset's sessions (names), and the one in use.
+    pub sessions: Vec<String>,
+    pub active_session: Option<u32>,
+    /// The Mac's own screens are dark (its display is in the headset).
+    pub headset_only: bool,
 }
 
 /// State shared by the host thread and the menu bar.
@@ -287,6 +292,9 @@ pub struct App {
     pub reconfigure: Notify,
     /// Signalled when Frame Display is turned on or off.
     pub power: Notify,
+    /// A session picked in the menu (None: a new one), for the headset.
+    pub pick: Mutex<Option<Option<u32>>>,
+    pub picked: Notify,
 }
 
 impl App {
@@ -296,6 +304,8 @@ impl App {
             status: Mutex::new(Status::default()),
             reconfigure: Notify::new(),
             power: Notify::new(),
+            pick: Mutex::new(None),
+            picked: Notify::new(),
         })
     }
 

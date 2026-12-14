@@ -72,6 +72,10 @@ enum NetEvent {
     HostSettings(proto::HostSettings),
     /// The Mac's light/dark appearance.
     Appearance(bool),
+    /// A session picked in the Mac's menu (None: a new one).
+    SelectSession(Option<u32>),
+    /// The Mac's own screens are dark (its display is in the headset).
+    HeadsetOnly(bool),
 }
 
 /// From the menu to the network thread.
@@ -319,6 +323,12 @@ fn night() -> bool {
     !(7..19).contains(&hour)
 }
 
+/// Where the controller action manifest and default bindings are written.
+pub fn input_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join(".local/share/frame-mac-display/input")
+}
+
 /// Whether the app starts with SteamVR (its user service is enabled). None if unknown.
 fn autostart_enabled() -> Option<bool> {
     let out = std::process::Command::new("systemctl")
@@ -409,6 +419,16 @@ async fn session(
                     if events.send(NetEvent::Displays(d)).is_err() { return Ok(Stop::Quit) }
                 }
                 Ok(HostMsg::Error(e)) => bail!("Mac: {e}"),
+                Ok(HostMsg::SelectSession { index }) => {
+                    if events.send(NetEvent::SelectSession(index)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
+                Ok(HostMsg::HeadsetOnly(on)) => {
+                    if events.send(NetEvent::HeadsetOnly(on)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
                 Ok(HostMsg::Appearance { dark }) => {
                     if events.send(NetEvent::Appearance(dark)).is_err() {
                         return Ok(Stop::Quit);
@@ -938,7 +958,7 @@ enum Action {
     None,
     /// Size or curve changed: save it.
     Changed,
-    /// A drag ended: snap to neighbours, then save.
+    /// A drag ended: save.
     Dropped,
     /// Move-all button pressed: drag every screen together (see `group_device`).
     GroupGrab,
@@ -1493,7 +1513,6 @@ impl Screen {
                     [0, 1, 2].map(|r| c[r][3] + (0..3).map(|i| c[r][i] * d.offset[i]).sum::<f32>());
             }
             self.place.set_rotation(&r);
-            // shown after lining up with neighbours (see align_to_neighbors in the main loop)
         }
         action
     }
@@ -1697,14 +1716,30 @@ fn show(
         layouts.active.or_else(|| layouts.recent().first().copied());
     let mut conn = Conn::Idle;
     let mut collapsed = false;
+    // The menu opens while pointed at (and for a moment after), folding when you look away;
+    // open for a few seconds at start so it can be found.
+    let mut menu_focus = Instant::now() + Duration::from_secs(4);
     let mut armed_delete: Option<(usize, Instant)> = None;
     // The session's displays, asked of the Mac on connecting: until they arrive, what the Mac
     // sends isn't recorded as the session's.
     let mut pending_layout: Option<(Vec<u32>, Vec<u32>, Instant)> = None;
     let mut settings_page = false;
+    let mut presets_page = false;
+    // How many screens the preset was last laid out for (it re-arranges when that changes).
+    let mut preset_count = usize::MAX;
     let mut mac_settings: Option<proto::HostSettings> = None;
     let mut autostart = autostart_enabled();
     let mut mac_dark: Option<bool> = None;
+    // the controller actions (thumbstick click, trigger hold); without them the menu still works
+    let actions = vr
+        .load_actions(&input_dir())
+        .map_err(|e| warn!("controller actions unavailable: {e:#}"))
+        .ok();
+    let mut headset_only = false;
+    // A session picked in the Mac's menu, handled with the menu's own taps.
+    let mut mac_pick: Option<Option<u32>> = None;
+    // The session list as last sent to the Mac.
+    let mut sent_sessions: Option<(Vec<String>, Option<u32>)> = None;
     let headset_look = headset_appearance();
     let mut theme_checked = Instant::now() - Duration::from_secs(60);
     layouts.save(); // older files: written in the sessions format now
@@ -1751,10 +1786,10 @@ fn show(
             batch.extend(events.try_iter());
             for ev in batch {
                 match ev {
+                    NetEvent::SelectSession(p) => mac_pick = Some(p),
+                    NetEvent::HeadsetOnly(on) => headset_only = on,
                     NetEvent::Connected(h) => {
-                        if !matches!(conn, Conn::Connected(_)) {
-                            collapsed = true; // out of the way once connected
-                        }
+                        sent_sessions = None;
                         host = h;
                         conn = Conn::Connected(host.clone());
                         sel_host = Some(host.clone());
@@ -1879,6 +1914,7 @@ fn show(
                         if let Conn::Connected(h) = &conn {
                             conn = Conn::Connecting(h.clone());
                         }
+                        headset_only = false;
                         if why == "disconnected" {
                             conn = Conn::Idle;
                             mac_settings = None;
@@ -1897,24 +1933,9 @@ fn show(
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
                 let action = screens[i].handle_input(&vr, &ctl);
-                if screens[i].drag.as_ref().is_some_and(|d| d.turn_only) {
+                if screens[i].drag.is_some() {
+                    // free movement: the screen stays exactly where it is held
                     let _ = screens[i].apply_placement(&vr);
-                } else if screens[i].drag.is_some() {
-                    // Free movement; edges snap together when it touches another screen.
-                    let others: Vec<Placement> = screens
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, _)| *j != i)
-                        .map(|(_, o)| o.place)
-                        .collect();
-                    let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
-                    let raw = screens[i].place;
-                    let s = &mut screens[i];
-                    // the controller sets `raw` afresh each frame, so it lets go by itself
-                    if let Some(p) = layout::align_to_neighbors(&raw, &others, eye) {
-                        s.place = p;
-                    }
-                    let _ = s.apply_placement(&vr);
                 }
                 if action == Action::GroupGrab
                     && let Some(dev) = screens[i].group_device
@@ -2100,16 +2121,43 @@ fn show(
             }
             // The menu panel.
             let mut want_connect = false;
+            // a session picked on the Mac: like tapping it in the menu
+            match mac_pick.take() {
+                Some(Some(i)) if (i as usize) < layouts.sessions.len() => {
+                    let i = i as usize;
+                    info!("Mac menu: session {:?}", layouts.sessions[i].name);
+                    sel_session = Some(i);
+                    want_connect |= conn != Conn::Idle && layouts.active != Some(i);
+                }
+                Some(None) => {
+                    info!("Mac menu: new session");
+                    sel_session = None;
+                    want_connect |= conn != Conn::Idle;
+                }
+                _ => {}
+            }
             for ev in menu.handle(&vr) {
                 match ev {
                     MenuEvent::Moved => {
                         layouts.menu = Some(menu.place);
                         dirty_since.get_or_insert(Instant::now());
                     }
-                    MenuEvent::Fold => collapsed = !collapsed,
                     MenuEvent::Tap(Hit::Header) => {}
                     MenuEvent::Tap(Hit::Settings) => settings_page = true,
-                    MenuEvent::Tap(Hit::Back) => settings_page = false,
+                    MenuEvent::Tap(Hit::Back) => {
+                        settings_page = false;
+                        presets_page = false;
+                    }
+                    MenuEvent::Tap(Hit::Presets) => presets_page = true,
+                    MenuEvent::Tap(Hit::Preset(i)) => {
+                        layouts.preset = layout::Preset::ALL.get(i).copied();
+                        info!("preset: {:?}", layouts.preset);
+                        arrange = true;
+                    }
+                    MenuEvent::Tap(Hit::PresetOff) => {
+                        layouts.preset = None;
+                        dirty_since.get_or_insert(Instant::now());
+                    }
                     MenuEvent::Tap(
                         h @ (Hit::Mirror
                         | Hit::VirtualMinus
@@ -2256,6 +2304,24 @@ fn show(
                     conn = Conn::Connecting(name);
                 }
             }
+            // the session list, for the Mac's menu
+            if matches!(conn, Conn::Connected(_)) {
+                let now = (
+                    layouts
+                        .sessions
+                        .iter()
+                        .map(|s| s.name.clone())
+                        .collect::<Vec<_>>(),
+                    layouts.active.map(|a| a as u32),
+                );
+                if sent_sessions.as_ref() != Some(&now) {
+                    let _ = ctl.send(ClientMsg::Sessions {
+                        names: now.0.clone(),
+                        active: now.1,
+                    });
+                    sent_sessions = Some(now);
+                }
+            }
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -2277,6 +2343,10 @@ fn show(
                     }
                 }
             }
+            if vr.is_hover_target(menu.overlay) || menu.dragging() {
+                menu_focus = menu_focus.max(Instant::now());
+            }
+            collapsed = Instant::now() > menu_focus + Duration::from_millis(900);
             let view = View {
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host
@@ -2299,11 +2369,16 @@ fn show(
                     .filter(|(_, t)| t.elapsed() < REMOVE_CONFIRM)
                     .map(|(i, _)| i),
                 settings: settings_page,
+                presets: presets_page,
+                preset: layouts
+                    .preset
+                    .and_then(|p| layout::Preset::ALL.iter().position(|q| *q == p)),
                 mac: mac_settings.clone(),
                 bars_pinned: layouts.bars_pinned,
                 summon: layouts.summon,
                 autostart,
                 dark: crate::art::dark(),
+                headset_only,
                 theme: match layouts.theme.as_str() {
                     "light" => "Light".into(),
                     "dark" => "Dark".into(),
@@ -2332,8 +2407,14 @@ fn show(
                 lively = Instant::now();
             }
             let free = !vr.dashboard_visible() && vr.scene_focus_pid() == 0;
+            let hands = actions
+                .as_ref()
+                .map(|a| vr.poll_actions(a))
+                .unwrap_or_default();
             for (k, slot) in summon.iter_mut().enumerate() {
-                let buttons = vr.hand_buttons(k == 1);
+                let buttons = vr
+                    .hand_device(k == 1)
+                    .map(|dev| (dev, hands[k].menu, hands[k].bring));
                 // press a thumbstick in: the screens come to you (not in games)
                 let stick = buttons.is_some_and(|b| b.2);
                 if stick && !stick_was[k] && free && !screens.is_empty() {
@@ -2360,7 +2441,7 @@ fn show(
                             // 60 cm out along the controller, where it points
                             let pos = [0, 1, 2].map(|i| c.m[i][3] - c.m[i][2] * 0.6);
                             menu.move_to(&vr, pos);
-                            collapsed = false;
+                            menu_focus = Instant::now() + Duration::from_secs(2);
                             layouts.menu = Some(menu.place);
                             dirty_since.get_or_insert(Instant::now());
                             info!(
@@ -2387,6 +2468,35 @@ fn show(
                 }
                 arrange = true;
                 info!("screens brought to you");
+            }
+            // preset mode: moving a screen yourself means arranging by hand again; screens
+            // coming or going re-arrange the rest
+            if layouts.preset.is_some()
+                && (group.is_some() || screens.iter().any(|s| s.drag.is_some()))
+            {
+                info!("screen moved by hand: preset off");
+                layouts.preset = None;
+            }
+            if layouts.preset.is_some() && screens.len() != preset_count && !screens.is_empty() {
+                arrange = true;
+            }
+            if arrange && let Some(preset) = layouts.preset {
+                arrange = false;
+                preset_count = screens.len();
+                // the main screen first: the Mac's own display, then by number
+                screens.sort_by_key(|s| display_number(&s.info).unwrap_or(0));
+                let now: Vec<layout::Placement> = screens.iter().map(|s| s.place).collect();
+                let hmd = vr.hmd_pose();
+                for (s, p) in
+                    screens
+                        .iter_mut()
+                        .zip(layout::arrange_preset(preset, hmd.as_ref(), &now, dist))
+                {
+                    s.place = p;
+                    let _ = s.apply_placement(&vr);
+                    layouts.screens.insert(s.key.clone(), p);
+                }
+                dirty_since.get_or_insert(Instant::now());
             }
             if arrange {
                 // Keep the screens' current left-to-right order and sizes.

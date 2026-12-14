@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 mod arrange;
 #[cfg(target_os = "macos")]
+mod blackout;
+#[cfg(target_os = "macos")]
 mod capture;
 #[cfg(target_os = "macos")]
 mod encode;

@@ -35,11 +35,11 @@ fn main() -> Result<()> {
         Some("probe-input") => {
             // Dev aid: what this app can see of the controllers (summoning the menu).
             let vr = openvr::Vr::init_overlay()?;
+            let actions = vr.load_actions(&client::input_dir())?;
             for _ in 0..40 {
                 println!(
-                    "left {:?}  right {:?}  scene pid {}  dashboard {}",
-                    vr.hand_buttons(false),
-                    vr.hand_buttons(true),
+                    "hands {:?}  scene pid {}  dashboard {}",
+                    vr.poll_actions(&actions),
                     vr.scene_focus_pid(),
                     vr.dashboard_visible()
                 );

@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// mDNS service type the Mac advertises.
 pub const SERVICE_TYPE: &str = "_framedisplay._udp.local.";
 pub const DEFAULT_PORT: u16 = 47_900;
@@ -140,6 +140,12 @@ pub enum ClientMsg {
     },
     /// A setting changed in the headset's menu.
     ChangeSetting(SettingChange),
+    /// The headset's saved sessions (most recent first) and which one is in use, for the
+    /// Mac's menu.
+    Sessions {
+        names: Vec<String>,
+        active: Option<u32>,
+    },
 }
 
 /// Messages from the Mac (host) to the Frame (client).
@@ -167,6 +173,13 @@ pub enum HostMsg {
     Appearance {
         dark: bool,
     },
+    /// Switch to a saved session (index into `ClientMsg::Sessions`), or None for a new one:
+    /// picked in the Mac's menu.
+    SelectSession {
+        index: Option<u32>,
+    },
+    /// The Mac's own screens are dark while its display is in the headset.
+    HeadsetOnly(bool),
 }
 
 /// The Mac's settings as the headset's menu shows them. Lists are the choices, as labels.

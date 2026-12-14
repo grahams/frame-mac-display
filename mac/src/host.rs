@@ -423,6 +423,14 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         })
     };
 
+    // Headset only: with the Mac's display in the headset, its own screens go dark.
+    let ours: Vec<u32> = streams.iter().map(|s| s.cg_id).collect();
+    let headset_only = s
+        .mirror_main
+        .then(|| crate::blackout::HeadsetOnly::start(&ours));
+    app.set_status(|st| st.headset_only = headset_only.is_some());
+    let _ = net::send_msg(&mut tx, &HostMsg::HeadsetOnly(headset_only.is_some())).await;
+
     let trusted = input::accessibility_trusted(false);
     if !trusted {
         warn!("no Accessibility permission: clicks from the headset are ignored");
@@ -503,10 +511,20 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                             });
                         }
                     }
+                    ClientMsg::Sessions { names, active } => {
+                        app.set_status(|st| { st.sessions = names; st.active_session = active; });
+                    }
                     other => info!("client: {other:?} (not handled yet)"),
                 }
             }
             e = conn.closed() => break Err(e.into()),
+            _ = app.picked.notified() => {
+                let pick = app.pick.lock().unwrap().take();
+                if let Some(index) = pick {
+                    info!("menu: session {index:?}");
+                    let _ = net::send_msg(&mut tx, &HostMsg::SelectSession { index }).await;
+                }
+            }
             _ = app.power.notified() => {
                 if !app.settings().enabled {
                     info!("turned off: ending the session");
@@ -524,6 +542,12 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         }
     };
     sender.abort();
+    drop(headset_only); // the Mac's screens come back
+    app.set_status(|st| {
+        st.headset_only = false;
+        st.sessions.clear();
+        st.active_session = None;
+    });
     drop(streams); // stop captures before removing the virtual displays
     drop(virtuals);
     result
