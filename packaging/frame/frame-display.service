@@ -10,9 +10,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=@BINARY@ connect
-# Back again if SteamVR restarts on its own (steamvr.service keeps running), or after a
-# crash. Closing it from the dashboard (+ > Frame Display) stops it until SteamVR next starts.
-Restart=always
+# Back again after a crash. Closing it (the menu's close button, or + > Frame Display in the
+# dashboard) leaves it off until it's started again or SteamVR next starts.
+Restart=on-failure
 RestartSec=5
 Environment=RUST_LOG=info
 Nice=0

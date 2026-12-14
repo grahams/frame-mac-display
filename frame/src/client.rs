@@ -2287,6 +2287,10 @@ fn show(
                         }
                     }
                     MenuEvent::Tap(Hit::Recenter) => bring = true,
+                    MenuEvent::Tap(Hit::Close) => {
+                        info!("closed from the menu");
+                        return Ok(());
+                    }
                     MenuEvent::Tap(Hit::Main) => {
                         if conn == Conn::Idle {
                             want_connect = true;

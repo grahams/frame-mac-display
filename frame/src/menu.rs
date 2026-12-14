@@ -148,6 +148,8 @@ pub struct View {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Header,
+    /// Turn the app off (until it's started again from the dashboard or SteamVR restarts).
+    Close,
     Host(String),
     Session(usize),
     NewSession,
@@ -224,17 +226,24 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     labels.push((
         inner.0 + 54.0,
         y + HEADER_H / 2.0 + 11.0,
-        text.fit(&title, 30.0, inner.1 - inner.0 - 120.0),
+        text.fit(&title, 30.0, inner.1 - inner.0 - 170.0),
         30.0,
         INK,
     ));
     // grip: six dots, "drag me"
     let cy = y + HEADER_H / 2.0;
-    for gx in [inner.1 - 50.0, inner.1 - 34.0] {
+    for gx in [inner.1 - 100.0, inner.1 - 84.0] {
         for gy in [cy - 13.0, cy, cy + 13.0] {
             segs.push((gx, gy, gx, gy, 4.0));
         }
     }
+    // close: turns the app off (found before the header, so it wins)
+    let (cx0, cx1) = (inner.1 - 58.0, inner.1 - 12.0);
+    chips.push((cx0, cy - 23.0, cx1, cy + 23.0, 14.0, [255.0, 196.0, 210.0]));
+    let (mx, d) = ((cx0 + cx1) / 2.0, 9.0);
+    segs.push((mx - d, cy - d, mx + d, cy + d, 3.5));
+    segs.push((mx - d, cy + d, mx + d, cy - d, 3.5));
+    hits.push(((cx0 - 4.0, y, cx1 + 8.0, y + HEADER_H), Hit::Close));
     hits.push(((inner.0, y, inner.1, y + HEADER_H), Hit::Header));
     y += HEADER_H + 22.0;
 
@@ -916,7 +925,7 @@ mod tests {
         let mut v = view();
         v.collapsed = true;
         let (_, hf, hits) = render(&t, &v);
-        assert!(hf < 160 && hits.len() == 1, "{hf}");
+        assert!(hf < 160 && hits.len() == 2, "{hf}"); // header and close
         // settings page
         let mut v = view();
         v.settings = true;

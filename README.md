@@ -54,7 +54,8 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 ## Using it
 
 **The menu in VR** opens in front of you when the app starts. Drag its header (the grip dots)
-to move it. It opens while you point at it and folds down to one line when you point away. Hold
+to move it; the × next to them turns the app off (start it again from the dashboard's + menu,
+or it starts with SteamVR next time). It opens while you point at it and folds down to one line when you point away. Hold
 the trigger while pointing at empty space and the menu comes to where you point; hold either
 thumbstick in to bring the screens to you (neither while a game is running). A ring fills while
 you hold; let go before it's full and nothing happens. Both are SteamVR input actions
