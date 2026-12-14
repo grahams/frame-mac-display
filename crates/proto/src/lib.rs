@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// mDNS service type the Mac advertises.
 pub const SERVICE_TYPE: &str = "_framedisplay._udp.local.";
 pub const DEFAULT_PORT: u16 = 47_900;
@@ -162,6 +162,11 @@ pub enum HostMsg {
     Error(String),
     /// The Mac's settings, for the headset's menu (sent after Welcome).
     Settings(HostSettings),
+    /// The Mac's light/dark appearance (sent after Welcome and whenever it changes), so the
+    /// headset's controls can match.
+    Appearance {
+        dark: bool,
+    },
 }
 
 /// The Mac's settings as the headset's menu shows them. Lists are the choices, as labels.

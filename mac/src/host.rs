@@ -276,6 +276,8 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     )
     .await?;
     net::send_msg(&mut tx, &HostMsg::Settings(app.settings().for_headset())).await?;
+    let mut dark = mac_is_dark();
+    net::send_msg(&mut tx, &HostMsg::Appearance { dark }).await?;
     app.set_status(|st| {
         st.connection = Connection::Connected {
             device: device.clone(),
@@ -412,8 +414,18 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     let mut injector = Injector::default();
     let mut pointer: HashMap<u32, (f32, f32)> = HashMap::new();
     let cg = |d: u32| streams.get(d as usize).map(|s| s.cg_id);
+    let mut look = tokio::time::interval(std::time::Duration::from_secs(5));
     let result = loop {
         tokio::select! {
+            _ = look.tick() => {
+                // light/dark can change at any time (Auto follows the time of day)
+                let now = mac_is_dark();
+                if now != dark {
+                    dark = now;
+                    info!("appearance: {}", if dark { "dark" } else { "light" });
+                    let _ = net::send_msg(&mut tx, &HostMsg::Appearance { dark }).await;
+                }
+            }
             msg = net::recv_msg::<ClientMsg>(&mut rx) => {
                 let msg = match msg { Ok(m) => m, Err(e) => break Err(e) };
                 match msg {
@@ -490,4 +502,14 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     drop(streams); // stop captures before removing the virtual displays
     drop(virtuals);
     result
+}
+
+/// Whether the Mac is in dark mode right now (Auto included: the global
+/// `AppleInterfaceStyle` is "Dark" exactly while it shows dark).
+fn mac_is_dark() -> bool {
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "Dark")
+        .unwrap_or(false)
 }

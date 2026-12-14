@@ -63,8 +63,11 @@ where you point (not while a game is running).
 - **Bring screens to me:** every screen comes back in a row in front of you, if any got lost.
 - **Settings:**
   - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
-  - *Headset:* control bars fading or always shown, holding the trigger for the menu, and
-    starting with SteamVR.
+  - *Headset:* control bars fading or always shown, theme, holding the trigger for the menu,
+    and starting with SteamVR.
+- **Theme:** *Auto* follows the Mac's light or dark mode while connected, otherwise the
+  headset's own preference, otherwise the time of day (dark from 7 pm to 7 am). Or pick
+  *Light* or *Dark*.
 
 **Mac menu bar:**
 - **Show Mac Display in Headset:** mirrors the Mac's own screen.

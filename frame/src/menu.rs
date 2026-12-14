@@ -25,7 +25,7 @@ const SKY: [f32; 3] = [159.0, 216.0, 255.0];
 const MINT: [f32; 3] = [158.0, 230.0, 196.0];
 const PINK: [f32; 3] = [255.0, 179.0, 209.0];
 const CORAL: [f32; 3] = [255.0, 128.0, 128.0];
-const CARD: [f32; 3] = [250.0, 248.0, 255.0];
+use art::CARD;
 const GREY: [f32; 3] = [110.0, 110.0, 120.0];
 
 static FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSans-Bold.ttf");
@@ -132,6 +132,10 @@ pub struct View {
     pub summon: bool,
     /// None: unknown.
     pub autostart: Option<bool>,
+    /// Drawn dark (also makes the panel redraw when it flips).
+    pub dark: bool,
+    /// The theme setting as shown ("Auto (dark)", "Light"…).
+    pub theme: String,
 }
 
 /// Something on the panel that can be tapped.
@@ -156,6 +160,7 @@ pub enum Hit {
     Bars,
     Summon,
     Autostart,
+    Theme,
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -408,6 +413,15 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     all.extend(chips);
     let mut img = art::paint(MENU_W_PX, h_px, &all, &[], 6.0, border);
     for (x, base, s, px, col) in labels {
+        // black and grey text follow the theme of what they sit on (pastels keep black)
+        let under = art::fill_at(&all[1..], x + 2.0, base - px * 0.3);
+        let col = if col == INK {
+            art::ink_on(under)
+        } else if col == GREY {
+            art::grey_on(under)
+        } else {
+            col
+        };
         text.draw(&mut img, MENU_W_PX, x, base, &s, px, col);
     }
     (img, h_px, hits)
@@ -549,6 +563,7 @@ fn settings_page(
         v.bars_pinned,
         Hit::Bars,
     );
+    setting(chips, hits, labels, y, "Theme", &v.theme, false, Hit::Theme);
     setting(
         chips,
         hits,
@@ -786,6 +801,8 @@ mod tests {
             bars_pinned: false,
             summon: true,
             autostart: Some(true),
+            dark: false,
+            theme: "Auto (light)".into(),
         }
     }
 
@@ -822,7 +839,8 @@ mod tests {
             v2.hosts.clear();
             let mut v3 = view();
             v3.settings = true;
-            for (k, vv) in [view(), v2, v3].iter().enumerate() {
+            for (k, vv) in [view(), v2, v3.clone(), view(), v3].iter().enumerate() {
+                art::set_dark(k >= 3);
                 let (img, h, _) = render(&t, vv);
                 let mut out = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
                 for px in img.as_chunks::<4>().0 {
@@ -833,6 +851,7 @@ mod tests {
                 }
                 std::fs::write(format!("{p}.{k}.ppm"), out).unwrap();
             }
+            art::set_dark(false);
         }
     }
 }

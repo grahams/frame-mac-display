@@ -450,6 +450,13 @@ pub struct Layouts {
     /// Holding the trigger at empty space brings the menu (setting).
     #[serde(default = "yes")]
     pub summon: bool,
+    /// "auto" (the Mac's, else the headset's, else the time of day), "light" or "dark".
+    #[serde(default = "auto")]
+    pub theme: String,
+}
+
+fn auto() -> String {
+    "auto".into()
 }
 
 fn yes() -> bool {
@@ -484,6 +491,7 @@ impl Default for Layouts {
             active: None,
             menu: None,
             summon: true,
+            theme: auto(),
         }
     }
 }

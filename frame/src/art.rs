@@ -7,6 +7,68 @@ pub const INK: [f32; 3] = [17.0, 17.0, 17.0];
 pub const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
 pub const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
 
+/// The menu's background card (light mode).
+pub const CARD: [f32; 3] = [250.0, 248.0, 255.0];
+/// Light text, for dark chips.
+pub const LIGHT_INK: [f32; 3] = [238.0, 238.0, 244.0];
+
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Dark mode: neutral chips (white, the card) turn dark grey with light text; the pastel
+/// buttons keep their colours and black glyphs, and outlines and shadows stay black.
+pub fn set_dark(on: bool) {
+    DARK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// White and the near-whites: the fills that follow the theme.
+fn neutral(c: [f32; 3]) -> bool {
+    c[0].min(c[1]).min(c[2]) >= 220.0 && c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) < 16.0
+}
+
+/// A fill as drawn in the current theme.
+pub fn themed(c: [f32; 3]) -> [f32; 3] {
+    if !dark() || !neutral(c) {
+        c
+    } else if c == CARD {
+        [30.0, 30.0, 37.0]
+    } else if c == WHITE {
+        [52.0, 52.0, 63.0]
+    } else {
+        [72.0, 72.0, 86.0]
+    }
+}
+
+/// Text and glyph colour on a fill (`None`: on nothing, the panel's own background).
+pub fn ink_on(fill: Option<[f32; 3]>) -> [f32; 3] {
+    if dark() && fill.is_none_or(neutral) {
+        LIGHT_INK
+    } else {
+        INK
+    }
+}
+
+/// Secondary (grey) text on a fill.
+pub fn grey_on(fill: Option<[f32; 3]>) -> [f32; 3] {
+    if dark() && fill.is_none_or(neutral) {
+        [160.0, 160.0, 176.0]
+    } else {
+        [110.0, 110.0, 120.0]
+    }
+}
+
+/// The topmost chip under a point.
+pub fn fill_at(chips: &[Chip], x: f32, y: f32) -> Option<[f32; 3]> {
+    chips
+        .iter()
+        .rev()
+        .find(|c| x >= c.0 && x <= c.2 && y >= c.1 && y <= c.3)
+        .map(|c| c.5)
+}
+
 /// A thick line from (x0, y0) to (x1, y1) with half-thickness r.
 pub type Seg = (f32, f32, f32, f32, f32);
 
@@ -31,6 +93,11 @@ pub fn paint(w: u32, h: u32, chips: &[Chip], segs: &[Seg], shadow: f32, border: 
         (px - x0 - dx * t).hypot(py - y0 - dy * t) - r
     };
     let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
+    // glyphs take the ink for the chip they sit on
+    let seg_ink: Vec<[f32; 3]> = segs
+        .iter()
+        .map(|g| ink_on(fill_at(chips, (g.0 + g.2) / 2.0, (g.1 + g.3) / 2.0)))
+        .collect();
     let mut img = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
@@ -51,10 +118,10 @@ pub fn paint(w: u32, h: u32, chips: &[Chip], segs: &[Seg], shadow: f32, border: 
             for ch in chips {
                 let d = rrect(px, py, ch);
                 over(INK, cov(d));
-                over(ch.5, cov(d + border));
+                over(themed(ch.5), cov(d + border));
             }
-            for &g in segs {
-                over(INK, cov(seg_d(px, py, g)));
+            for (&g, &ink) in segs.iter().zip(&seg_ink) {
+                over(ink, cov(seg_d(px, py, g)));
             }
             let o = ((y * w + x) * 4) as usize;
             img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
@@ -234,11 +301,12 @@ pub fn tooltip_sheet() -> Vec<u8> {
         ));
     }
     let mut img = paint(w, h * TIPS as u32, &chips, &[], shadow, border);
+    let ink = ink_on(Some(WHITE));
     for (i, &m) in TIP_MASK.iter().enumerate() {
         if m > 0 {
             let k = m as f32 / 255.0;
             for c in 0..3 {
-                img[i * 4 + c] = (img[i * 4 + c] as f32 * (1.0 - k) + INK[c] * k) as u8;
+                img[i * 4 + c] = (img[i * 4 + c] as f32 * (1.0 - k) + ink[c] * k) as u8;
             }
         }
     }

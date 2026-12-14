@@ -70,6 +70,8 @@ enum NetEvent {
     Failed(String),
     /// The Mac's settings (for the menu's settings page).
     HostSettings(proto::HostSettings),
+    /// The Mac's light/dark appearance.
+    Appearance(bool),
 }
 
 /// From the menu to the network thread.
@@ -259,6 +261,64 @@ async fn network_loop(
     }
 }
 
+/// The headset's own light/dark preference (the desktop portal's color-scheme), polled in the
+/// background: 0 no preference, 1 dark, 2 light.
+fn headset_appearance() -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+    let pref = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let p = pref.clone();
+    let _ = std::thread::Builder::new()
+        .name("appearance".into())
+        .spawn(move || {
+            while std::sync::Arc::strong_count(&p) > 1 {
+                let v = std::process::Command::new("busctl")
+                    .args([
+                        "--user",
+                        "call",
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                        "org.freedesktop.portal.Settings",
+                        "ReadOne",
+                        "ss",
+                        "org.freedesktop.appearance",
+                        "color-scheme",
+                    ])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .split_whitespace()
+                            .last()?
+                            .parse::<u8>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                p.store(v, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+    pref
+}
+
+fn headset_pref(p: &std::sync::atomic::AtomicU8) -> Option<bool> {
+    match p.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Night by the local clock (7 pm to 7 am): dark when nothing else says.
+fn night() -> bool {
+    // SAFETY: plain libc time calls into a zeroed, owned struct.
+    let hour = unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm.tm_hour
+    };
+    !(7..19).contains(&hour)
+}
+
 /// Whether the app starts with SteamVR (its user service is enabled). None if unknown.
 fn autostart_enabled() -> Option<bool> {
     let out = std::process::Command::new("systemctl")
@@ -349,6 +409,11 @@ async fn session(
                     if events.send(NetEvent::Displays(d)).is_err() { return Ok(Stop::Quit) }
                 }
                 Ok(HostMsg::Error(e)) => bail!("Mac: {e}"),
+                Ok(HostMsg::Appearance { dark }) => {
+                    if events.send(NetEvent::Appearance(dark)).is_err() {
+                        return Ok(Stop::Quit);
+                    }
+                }
                 Ok(HostMsg::Settings(h)) => {
                     if events.send(NetEvent::HostSettings(h)).is_err() { return Ok(Stop::Quit) }
                 }
@@ -703,6 +768,20 @@ fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
         let t = (((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
         (px - x0 - dx * t).hypot(py - y0 - dy * t) - r
     };
+    // glyphs take the ink of the chip under them (light on dark chips in dark mode)
+    let seg_ink: Vec<[f32; 3]> = segs
+        .iter()
+        .map(|g| {
+            let x = (g.0 + g.2) / 2.0;
+            crate::art::ink_on(
+                chips
+                    .iter()
+                    .rev()
+                    .find(|c| x >= c.0.0 && x <= c.0.1)
+                    .map(|c| c.1),
+            )
+        })
+        .collect();
     let mut img = vec![0u8; (BAR_PX.0 * BAR_PX.1 * 4) as usize];
     for y in 0..BAR_PX.1 {
         for x in 0..BAR_PX.0 {
@@ -724,10 +803,10 @@ fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
             for &(z, fill, r) in &chips {
                 let d = rrect(px, py, z, r);
                 over(INK, cov(d));
-                over(fill, cov(d + border));
+                over(crate::art::themed(fill), cov(d + border));
             }
-            for &g in &segs {
-                over(INK, cov(seg_d(px, py, g)));
+            for (&g, &ink) in segs.iter().zip(&seg_ink) {
+                over(ink, cov(seg_d(px, py, g)));
             }
             let o = ((y * BAR_PX.0 + x) * 4) as usize;
             img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
@@ -815,6 +894,8 @@ fn badge_image(number: Option<u32>) -> Vec<u8> {
     };
     let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
     let fill = if number.is_some() { WHITE } else { LAVENDER };
+    let ink = crate::art::ink_on(Some(fill));
+    let fill = crate::art::themed(fill);
     let mut img = vec![0u8; (BADGE_PX * BADGE_PX * 4) as usize];
     for y in 0..BADGE_PX {
         for x in 0..BADGE_PX {
@@ -834,7 +915,7 @@ fn badge_image(number: Option<u32>) -> Vec<u8> {
             over(INK, cov(d));
             over(fill, cov(d + border));
             for &g in &segs {
-                over(INK, cov(seg_d(px, py, g)));
+                over(ink, cov(seg_d(px, py, g)));
             }
             let o = ((y * BADGE_PX + x) * 4) as usize;
             img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
@@ -1423,6 +1504,37 @@ impl Screen {
         self.upload_bar_if(vr, false);
     }
 
+    /// Light/dark changed: draw this screen's controls again (a handful of uploads, once).
+    fn retheme(&mut self, vr: &Vr) {
+        let _ = vr.set_raw_once(
+            self.badge,
+            &mut badge_image(display_number(&self.info)),
+            BADGE_PX,
+            BADGE_PX,
+        );
+        self.upload_bar_if(vr, true);
+        if let Some(t) = self.tip {
+            let (tw, th) = crate::art::TIP_PX;
+            let _ = vr.set_raw_once(
+                t,
+                &mut crate::art::tooltip_sheet(),
+                tw,
+                th * crate::art::TIPS as u32,
+            );
+        }
+        if let Some(cells) = self.size_cells {
+            let mut sheet = crate::art::digit_sheet();
+            for c in cells {
+                let _ = vr.set_raw_once(
+                    c,
+                    &mut sheet,
+                    crate::art::CELL.0 * crate::art::CELLS,
+                    crate::art::CELL.1,
+                );
+            }
+        }
+    }
+
     /// `force`: a deliberate tap (the bars button), drawn even if the bar changed just now.
     fn upload_bar_if(&mut self, vr: &Vr, force: bool) {
         if !force && self.last_bar_upload.elapsed() < Duration::from_millis(300) {
@@ -1592,6 +1704,9 @@ fn show(
     let mut settings_page = false;
     let mut mac_settings: Option<proto::HostSettings> = None;
     let mut autostart = autostart_enabled();
+    let mut mac_dark: Option<bool> = None;
+    let headset_look = headset_appearance();
+    let mut theme_checked = Instant::now() - Duration::from_secs(60);
     layouts.save(); // older files: written in the sessions format now
     // Trigger holds per hand (left, right): since when, and whether it began on empty space.
     let mut summon: [Option<(Instant, bool)>; 2] = [None, None];
@@ -1650,6 +1765,10 @@ fn show(
                     }
                     NetEvent::HostSettings(h) => {
                         mac_settings = Some(h);
+                    }
+                    NetEvent::Appearance(d) => {
+                        mac_dark = Some(d);
+                        theme_checked = Instant::now() - Duration::from_secs(60);
                     }
                     NetEvent::Failed(why) => {
                         let h = match &conn {
@@ -1755,6 +1874,7 @@ fn show(
                         if why == "disconnected" {
                             conn = Conn::Idle;
                             mac_settings = None;
+                            mac_dark = None;
                         }
                         if !screens.is_empty() {
                             info!("disconnected ({why}); screens hidden until the Mac is back");
@@ -2027,6 +2147,16 @@ fn show(
                         }
                         dirty_since.get_or_insert(Instant::now());
                     }
+                    MenuEvent::Tap(Hit::Theme) => {
+                        layouts.theme = match layouts.theme.as_str() {
+                            "auto" => "light",
+                            "light" => "dark",
+                            _ => "auto",
+                        }
+                        .into();
+                        theme_checked = Instant::now() - Duration::from_secs(60);
+                        dirty_since.get_or_insert(Instant::now());
+                    }
                     MenuEvent::Tap(Hit::Summon) => {
                         layouts.summon = !layouts.summon;
                         dirty_since.get_or_insert(Instant::now());
@@ -2134,6 +2264,24 @@ fn show(
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
+            // light or dark: the setting, else the Mac's, else the headset's, else the clock
+            if theme_checked.elapsed() > Duration::from_secs(1) {
+                theme_checked = Instant::now();
+                let dark = match layouts.theme.as_str() {
+                    "light" => false,
+                    "dark" => true,
+                    _ => mac_dark
+                        .or_else(|| headset_pref(&headset_look))
+                        .unwrap_or_else(night),
+                };
+                if dark != crate::art::dark() {
+                    info!("theme: {}", if dark { "dark" } else { "light" });
+                    crate::art::set_dark(dark);
+                    for s in screens.iter_mut() {
+                        s.retheme(&vr);
+                    }
+                }
+            }
             let view = View {
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host
@@ -2160,6 +2308,15 @@ fn show(
                 bars_pinned: layouts.bars_pinned,
                 summon: layouts.summon,
                 autostart,
+                dark: crate::art::dark(),
+                theme: match layouts.theme.as_str() {
+                    "light" => "Light".into(),
+                    "dark" => "Dark".into(),
+                    _ => format!(
+                        "Auto ({})",
+                        if crate::art::dark() { "dark" } else { "light" }
+                    ),
+                },
             };
             menu.update(&vr, &view);
             // Hold the trigger pointing at empty space (no game running, dashboard closed):
@@ -2309,6 +2466,10 @@ mod tests {
 
     #[test]
     fn bar_image_is_opaque_in_the_middle() {
+        // preview only: BAR_DARK draws it dark (the theme is global, so not in normal runs)
+        if std::env::var_os("BAR_DARK").is_some() {
+            crate::art::set_dark(true);
+        }
         let img = super::bar_image(
             true,
             std::env::var_os("BAR_ARMED").is_some(),
