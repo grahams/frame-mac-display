@@ -226,24 +226,17 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     labels.push((
         inner.0 + 54.0,
         y + HEADER_H / 2.0 + 11.0,
-        text.fit(&title, 30.0, inner.1 - inner.0 - 170.0),
+        text.fit(&title, 30.0, inner.1 - inner.0 - 120.0),
         30.0,
         INK,
     ));
     // grip: six dots, "drag me"
     let cy = y + HEADER_H / 2.0;
-    for gx in [inner.1 - 100.0, inner.1 - 84.0] {
+    for gx in [inner.1 - 50.0, inner.1 - 34.0] {
         for gy in [cy - 13.0, cy, cy + 13.0] {
             segs.push((gx, gy, gx, gy, 4.0));
         }
     }
-    // close: turns the app off (found before the header, so it wins)
-    let (cx0, cx1) = (inner.1 - 58.0, inner.1 - 12.0);
-    chips.push((cx0, cy - 23.0, cx1, cy + 23.0, 14.0, [255.0, 196.0, 210.0]));
-    let (mx, d) = ((cx0 + cx1) / 2.0, 9.0);
-    segs.push((mx - d, cy - d, mx + d, cy + d, 3.5));
-    segs.push((mx - d, cy + d, mx + d, cy - d, 3.5));
-    hits.push(((cx0 - 4.0, y, cx1 + 8.0, y + HEADER_H), Hit::Close));
     hits.push(((inner.0, y, inner.1, y + HEADER_H), Hit::Header));
     y += HEADER_H + 22.0;
 
@@ -426,11 +419,25 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
             ));
             y += bh + 14.0;
         }
-        chips.push((inner.0, y, inner.1, y + bh, 20.0, fill));
-        hits.push(((inner.0, y, inner.1, y + bh), Hit::Main));
+        // Connect / Disconnect, and beside it × to turn the app off
+        let right = inner.1 - bh - 12.0;
+        chips.push((inner.0, y, right, y + bh, 20.0, fill));
+        hits.push(((inner.0, y, right, y + bh), Hit::Main));
+        chips.push((
+            right + 12.0,
+            y,
+            inner.1,
+            y + bh,
+            20.0,
+            [255.0, 196.0, 210.0],
+        ));
+        hits.push(((right + 12.0, y, inner.1, y + bh), Hit::Close));
+        let (mx, my, d) = ((right + 12.0 + inner.1) / 2.0, y + bh / 2.0, 12.0);
+        segs.push((mx - d, my - d, mx + d, my + d, 4.0));
+        segs.push((mx - d, my + d, mx + d, my - d, 4.0));
         let bw = text.width(button, 32.0);
         labels.push((
-            (inner.0 + inner.1) / 2.0 - bw / 2.0,
+            (inner.0 + right) / 2.0 - bw / 2.0,
             y + 49.0,
             button.into(),
             32.0,
@@ -918,6 +925,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
+        assert!(has(Hit::Close));
         assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
         assert!(has(Hit::Delete(0)), "other sessions can be deleted");
         assert!(!has(Hit::Delete(1)), "not the one in use");
@@ -925,7 +933,7 @@ mod tests {
         let mut v = view();
         v.collapsed = true;
         let (_, hf, hits) = render(&t, &v);
-        assert!(hf < 160 && hits.len() == 2, "{hf}"); // header and close
+        assert!(hf < 160 && hits.len() == 1, "{hf}");
         // settings page
         let mut v = view();
         v.settings = true;
