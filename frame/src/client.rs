@@ -860,7 +860,7 @@ impl Screen {
             self.place.pos =
                 [0, 1, 2].map(|r| c[r][3] + (0..3).map(|i| c[r][i] * d.offset[i]).sum::<f32>());
             self.place.set_rotation(&r);
-            let _ = self.apply_placement(vr);
+            // shown after snapping to the other screens (see snap_live in the main loop)
         }
         action
     }
@@ -1021,7 +1021,8 @@ fn show(
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
                 let action = screens[i].handle_input(&vr, &ctl);
-                if action == Action::Dropped {
+                if screens[i].drag.is_some() {
+                    // Snap to the other screens while it moves, so they line up exactly.
                     let others: Vec<Placement> = screens
                         .iter()
                         .enumerate()
@@ -1029,7 +1030,7 @@ fn show(
                         .map(|(_, o)| o.place)
                         .collect();
                     let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
-                    layout::snap(&mut screens[i].place, &others, eye);
+                    screens[i].place = layout::snap_live(&screens[i].place, &others, eye);
                     let _ = screens[i].apply_placement(&vr);
                 }
                 if action == Action::GroupGrab

@@ -76,7 +76,7 @@ cat <<EOF
 Frame Display is installed.
   * In VR: open the dashboard, press +, pick "Frame Display". Pick it again to close the screens.
   * On the Mac: run Frame Display (menu bar). The headset finds it by itself.
-  * Move a screen: drag the lavender grip under it (twist your wrist to turn or tilt it). − and + resize, hold the blue button to move all screens together (double-tap it to line them up), the peach one turns a display to portrait or back, the green one adds a display, × (tap twice) removes one.
+  * Move a screen: drag the lavender grip under it (twist your wrist to turn or tilt it; it snaps edge to edge, level and at the same depth as its neighbours). − and + resize, hold the blue button to move all screens together (double-tap it to line them up), the peach one turns a display to portrait or back, the green one adds a display, × (tap twice) removes one.
   * Logs: journalctl --user -u frame-display
   * Remove: $repo/packaging/frame/install.sh --uninstall
 EOF
