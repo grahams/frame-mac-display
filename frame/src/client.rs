@@ -27,10 +27,11 @@ use crate::openvr::{OverlayHandle, Vr, sys};
 
 const BAR_PX: (u32, u32) = (992, 72);
 const BAR_W_M: f32 = 0.485;
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ move all ][ ghost ][ rotate ][ add ][ × ]
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ move all ][ ghost ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
-const ZONE_GRIP: (f32, f32) = (188.0, 520.0);
+const ZONE_GRIP: (f32, f32) = (188.0, 428.0);
+const ZONE_TURN: (f32, f32) = (440.0, 524.0);
 const ZONE_ALL: (f32, f32) = (532.0, 616.0);
 const ZONE_GHOST: (f32, f32) = (624.0, 708.0);
 const ZONE_ROTATE: (f32, f32) = (716.0, 800.0);
@@ -270,6 +271,8 @@ struct Drag {
     still_since: Instant,
     /// Lined up with a neighbour (it stays put until pulled away).
     aligned: Option<Placement>,
+    /// Turn button: the screen pivots on its centre and doesn't move.
+    turn_only: bool,
 }
 
 struct Screen {
@@ -309,7 +312,7 @@ struct Screen {
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ move all ][ ghost ][ rotate ][ add ][ × ]
+///   [ − ][ + ]  ═══ grip ═══  [ turn ][ move all ][ ghost ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
 fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
@@ -327,6 +330,7 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_MINUS, WHITE, 14.0),
         (ZONE_PLUS, WHITE, 14.0),
         (ZONE_GRIP, LAVENDER, 32.0),
+        (ZONE_TURN, [170.0, 232.0, 226.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
         (ZONE_GHOST, [236.0, 236.0, 246.0], 14.0),
         (ZONE_ADD, MINT, 14.0),
@@ -358,6 +362,30 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     for i in 0..3 {
         let x = mid(ZONE_GRIP) + (i as f32 - 1.0) * 16.0;
         line(x, cy - 10.0, x, cy + 10.0, 3.0);
+    }
+    // turn in place: a little screen with a curved two-way arrow swinging round it
+    let (tx, rx, ry, ay) = (mid(ZONE_TURN), 25.0, 9.0, cy + 5.0);
+    line(tx - 7.0, cy - 17.0, tx + 7.0, cy - 17.0, 2.5);
+    line(tx + 7.0, cy - 17.0, tx + 7.0, cy - 3.0, 2.5);
+    line(tx + 7.0, cy - 3.0, tx - 7.0, cy - 3.0, 2.5);
+    line(tx - 7.0, cy - 3.0, tx - 7.0, cy - 17.0, 2.5);
+    let pt = |a: f32| (tx + rx * a.cos(), ay + ry * a.sin());
+    let (a0, a1) = (-0.35f32, std::f32::consts::PI + 0.35);
+    for k in 0..16 {
+        let (p, q) = (
+            pt(a0 + (a1 - a0) * k as f32 / 16.0),
+            pt(a0 + (a1 - a0) * (k + 1) as f32 / 16.0),
+        );
+        line(p.0, p.1, q.0, q.1, 2.5);
+    }
+    for (a, dir) in [(a0, -1.0f32), (a1, 1.0)] {
+        // arrowhead along the curve's direction of travel at each end
+        let (p, q) = (pt(a), pt(a + dir * 0.3));
+        let (dx, dy) = (p.0 - q.0, p.1 - q.1);
+        let n = dx.hypot(dy).max(1e-3);
+        let (ux, uy) = (dx / n * 9.0, dy / n * 9.0);
+        line(p.0, p.1, p.0 - ux - uy * 0.8, p.1 - uy + ux * 0.8, 2.5);
+        line(p.0, p.1, p.0 - ux + uy * 0.8, p.1 - uy - ux * 0.8, 2.5);
     }
     // move all: four-way arrows
     let (gx, gy, arm) = (mid(ZONE_ALL), cy, 19.0);
@@ -988,7 +1016,8 @@ impl Screen {
                         self.remove_armed = Some(Instant::now() + REMOVE_CONFIRM);
                         self.upload_bar(vr);
                     }
-                } else if within(ZONE_GRIP) {
+                } else if within(ZONE_GRIP) || within(ZONE_TURN) {
+                    let turn_only = within(ZONE_TURN);
                     let dev = ev.trackedDeviceIndex;
                     if let Some(c) = vr.device_pose(dev) {
                         let rc = layout::rotation_of(&c);
@@ -1008,6 +1037,7 @@ impl Screen {
                             anchor: self.place.pos,
                             still_since: Instant::now(),
                             aligned: None,
+                            turn_only,
                         });
                     }
                 }
@@ -1048,8 +1078,10 @@ impl Screen {
             // (yaw and tilt; roll is dropped so the screen stays level).
             let r = layout::mat_mul(&layout::rotation_of(&cp), &d.rot);
             let c = cp.m;
-            self.place.pos =
-                [0, 1, 2].map(|r| c[r][3] + (0..3).map(|i| c[r][i] * d.offset[i]).sum::<f32>());
+            if !d.turn_only {
+                self.place.pos =
+                    [0, 1, 2].map(|r| c[r][3] + (0..3).map(|i| c[r][i] * d.offset[i]).sum::<f32>());
+            }
             self.place.set_rotation(&r);
             // shown after lining up with neighbours (see align_to_neighbors in the main loop)
         }
@@ -1300,7 +1332,9 @@ fn show(
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
                 let action = screens[i].handle_input(&vr, &ctl);
-                if screens[i].drag.is_some() {
+                if screens[i].drag.as_ref().is_some_and(|d| d.turn_only) {
+                    let _ = screens[i].apply_placement(&vr);
+                } else if screens[i].drag.is_some() {
                     // Free movement; it lines up with a screen it touches once held still for
                     // a moment, and lets go when pulled away.
                     let others: Vec<Placement> = screens
