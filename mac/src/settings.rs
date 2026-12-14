@@ -72,6 +72,8 @@ pub struct Settings {
     /// Which virtual displays exist, by number ("Frame Display 2" is slot 2). Kept stable so
     /// removing one display leaves the others (and their windows and placement) alone.
     pub slots: Option<Vec<u32>>,
+    /// Virtual displays (by slot) turned to portrait.
+    pub portrait: Vec<u32>,
     pub resolution: Resolution,
     pub fps: u32,
     /// Bitrate per display while it changes (static screens send almost nothing).
@@ -85,6 +87,7 @@ impl Default for Settings {
             mirror_main: true,
             virtual_displays: 2,
             slots: None,
+            portrait: Vec::new(),
             resolution: Resolution::PRESETS[0],
             fps: 60,
             bitrate_mbps: 40,
@@ -135,7 +138,19 @@ impl Settings {
         true
     }
 
+    pub fn set_portrait(&mut self, slot: u32, on: bool) {
+        self.portrait.retain(|&s| s != slot);
+        if on {
+            self.portrait.push(slot);
+        }
+    }
+
+    pub fn is_portrait(&self, slot: u32) -> bool {
+        self.portrait.contains(&slot)
+    }
+
     pub fn remove_slot(&mut self, slot: u32) {
+        self.set_portrait(slot, false); // a display added later in this slot starts landscape
         let v = self.slots().into_iter().filter(|&s| s != slot).collect();
         self.set_slots(v);
     }

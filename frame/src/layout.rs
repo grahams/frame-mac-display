@@ -282,6 +282,10 @@ pub struct Layouts {
     /// Last Mac connected to (for automatic reconnection).
     #[serde(default)]
     pub last_host: Option<String>,
+    /// Which tracking space the placements are in: "room" (raw, unaffected by recentring).
+    /// Older files are in SteamVR's standing space and are converted once.
+    #[serde(default)]
+    pub space: String,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -293,6 +297,21 @@ pub fn config_dir() -> PathBuf {
 }
 
 impl Layouts {
+    /// Move placements saved in standing space into the room space, given the room → standing
+    /// transform (OpenVR's raw-zero-pose-to-standing pose).
+    pub fn convert_from_standing(&mut self, raw_to_standing: &HmdMatrix34_t) {
+        let r = rotation_of(raw_to_standing);
+        let rt = transpose(&r);
+        let t = [0, 1, 2].map(|i| raw_to_standing.m[i][3]);
+        for p in self.screens.values_mut() {
+            let d = [0, 1, 2].map(|i| p.pos[i] - t[i]);
+            p.pos = [0, 1, 2].map(|i| (0..3).map(|k| rt[i][k] * d[k]).sum());
+            let rot = mat_mul(&rt, &p.rotation());
+            p.set_rotation(&rot);
+        }
+        self.space = "room".into();
+    }
+
     fn path() -> PathBuf {
         config_dir().join("layout.json")
     }
@@ -414,6 +433,37 @@ mod tests {
         p.pitch = 0.4;
         p.square_up(eye);
         assert!((p.yaw - facing - 0.5).abs() < 1e-6 && p.pitch == 0.4);
+    }
+
+    #[test]
+    fn convert_from_standing_undoes_the_offset() {
+        // standing = raw turned 90° and shifted
+        let (sn, cs) = 1.0f32.sin_cos();
+        let m = HmdMatrix34_t {
+            m: [
+                [cs, 0.0, sn, 1.0],
+                [0.0, 1.0, 0.0, 0.5],
+                [-sn, 0.0, cs, -2.0],
+            ],
+        };
+        let mut raw = Placement::new([0.3, 1.2, -1.0], 1.0);
+        raw.yaw = 0.2;
+        // the same placement expressed in standing space
+        let r = rotation_of(&m);
+        let mut std_p = raw;
+        std_p.pos =
+            [0, 1, 2].map(|i| (0..3).map(|k| r[i][k] * raw.pos[k]).sum::<f32>() + m.m[i][3]);
+        std_p.set_rotation(&mat_mul(&r, &raw.rotation()));
+        let mut l = Layouts::default();
+        l.screens.insert("a".into(), std_p);
+        l.convert_from_standing(&m);
+        let back = l.screens["a"];
+        assert!(
+            (0..3).all(|i| (back.pos[i] - raw.pos[i]).abs() < 1e-5),
+            "{back:?}"
+        );
+        assert!((back.yaw - raw.yaw).abs() < 1e-5);
+        assert_eq!(l.space, "room");
     }
 
     #[test]

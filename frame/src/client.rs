@@ -25,15 +25,16 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_PX: (u32, u32) = (808, 72);
-const BAR_W_M: f32 = 0.40;
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ arrange ][ add ][ × ]
+const BAR_PX: (u32, u32) = (900, 72);
+const BAR_W_M: f32 = 0.44;
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ move all ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
 const ZONE_GRIP: (f32, f32) = (188.0, 520.0);
-const ZONE_ARRANGE: (f32, f32) = (532.0, 616.0);
-const ZONE_ADD: (f32, f32) = (624.0, 708.0);
-const ZONE_REMOVE: (f32, f32) = (716.0, 800.0);
+const ZONE_ALL: (f32, f32) = (532.0, 616.0);
+const ZONE_ROTATE: (f32, f32) = (624.0, 708.0);
+const ZONE_ADD: (f32, f32) = (716.0, 800.0);
+const ZONE_REMOVE: (f32, f32) = (808.0, 892.0);
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 const SIZE_STEP: f32 = 1.15;
@@ -270,12 +271,14 @@ struct Screen {
     /// × was tapped once: a second tap before this time removes the display.
     remove_armed: Option<Instant>,
     last_bar_upload: Instant,
+    /// The controller holding this screen's move-all button.
+    group_device: Option<u32>,
 }
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ arrange ][ add ][ × ]
-/// `removable`: draw ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
+///   [ − ][ + ]  ═══ grip ═══  [ move all ][ rotate ][ add ][ × ]
+/// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
 fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
@@ -284,6 +287,7 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const MINT: [f32; 3] = [158.0, 230.0, 196.0];
     const PINK: [f32; 3] = [255.0, 179.0, 209.0];
     const CORAL: [f32; 3] = [255.0, 128.0, 128.0];
+    const PEACH: [f32; 3] = [255.0, 214.0, 170.0];
     let shadow = 6.0;
     let border = 4.5;
     let (top, bottom) = (2.0, BAR_PX.1 as f32 - shadow - 2.0);
@@ -291,10 +295,11 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_MINUS, WHITE, 14.0),
         (ZONE_PLUS, WHITE, 14.0),
         (ZONE_GRIP, LAVENDER, 32.0),
-        (ZONE_ARRANGE, SKY, 14.0),
+        (ZONE_ALL, SKY, 14.0),
         (ZONE_ADD, MINT, 14.0),
     ];
     if removable {
+        chips.push((ZONE_ROTATE, PEACH, 14.0));
         chips.push((ZONE_REMOVE, if armed { CORAL } else { PINK }, 14.0));
     }
     let rrect = |px: f32, py: f32, (x0, x1): (f32, f32), r: f32| {
@@ -321,11 +326,14 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         let x = mid(ZONE_GRIP) + (i as f32 - 1.0) * 16.0;
         line(x, cy - 10.0, x, cy + 10.0, 3.0);
     }
-    // arrange: three little screens in a row
-    for i in 0..3 {
-        let x = mid(ZONE_ARRANGE) + (i as f32 - 1.0) * 17.0;
-        let h = if i == 1 { 7.0 } else { 5.0 };
-        line(x, cy - h, x, cy + h, 6.0);
+    // move all: four-way arrows
+    let (gx, gy, arm) = (mid(ZONE_ALL), cy, 19.0);
+    line(gx - arm, gy, gx + arm, gy, 2.5);
+    line(gx, gy - arm, gx, gy + arm, 2.5);
+    for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let (tx, ty) = (gx + dx * arm, gy + dy * arm);
+        line(tx, ty, tx - dx * 7.0 - dy * 6.0, ty - dy * 7.0 - dx * 6.0, 2.5);
+        line(tx, ty, tx - dx * 7.0 + dy * 6.0, ty - dy * 7.0 + dx * 6.0, 2.5);
     }
     // add: a screen outline with a plus beside it
     let (ax, s) = (mid(ZONE_ADD) - 7.0, 3.0);
@@ -340,6 +348,27 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     let (px_, py_) = (mid(ZONE_ADD) + 18.0, cy + 10.0);
     line(px_ - 8.0, py_, px_ + 8.0, py_, 3.0);
     line(px_, py_ - 8.0, px_, py_ + 8.0, 3.0);
+    if removable {
+        // rotate: a clockwise arc (↻) with an arrowhead
+        let (rx, rr) = (mid(ZONE_ROTATE), 12.0);
+        let arc = |k: f32| {
+            let a = (270.0 * k).to_radians(); // from the right, clockwise (y is down) to the top
+            (rx + rr * a.cos(), cy + rr * a.sin())
+        };
+        for i in 0..12 {
+            let (p0, p1) = (arc(i as f32 / 12.0), arc((i + 1) as f32 / 12.0));
+            line(p0.0, p0.1, p1.0, p1.1, 3.5);
+        }
+        // arrowhead at the end of the arc, pointing along it (clockwise)
+        let tip = arc(1.0);
+        let a = 270f32.to_radians();
+        let back = (a.sin(), -a.cos()); // opposite to the clockwise tangent (-sin a, cos a)
+        for turn in [-0.6f32, 0.6] {
+            let (sn, cs) = turn.sin_cos();
+            let d = (back.0 * cs - back.1 * sn, back.0 * sn + back.1 * cs);
+            line(tip.0, tip.1, tip.0 + d.0 * 11.0, tip.1 + d.1 * 11.0, 3.5);
+        }
+    }
     if removable {
         let x = mid(ZONE_REMOVE);
         if armed {
@@ -396,12 +425,16 @@ enum Action {
     Changed,
     /// A drag ended: snap to neighbours, then save.
     Dropped,
-    /// The arrange button: put every screen in a tidy row.
-    Arrange,
+    /// Move-all button pressed: drag every screen together (see `group_device`).
+    GroupGrab,
+    /// Move-all button released.
+    GroupRelease,
     /// The add button: ask the Mac for another display (placed beside this one).
     AddDisplay,
     /// × confirmed: ask the Mac to remove this display.
     RemoveDisplay,
+    /// Rotate: portrait ↔ landscape.
+    Rotate,
 }
 
 impl Screen {
@@ -440,6 +473,7 @@ impl Screen {
             pointer: (0.5, 0.5),
             remove_armed: None,
             last_bar_upload: Instant::now(),
+            group_device: None,
         };
         s.apply_placement(vr)?;
         vr.show(overlay)?;
@@ -595,8 +629,11 @@ impl Screen {
                     self.place.width_m = (self.place.width_m * k).clamp(0.3, 4.0);
                     let _ = self.apply_placement(vr);
                     action = action.max(Action::Changed);
-                } else if within(ZONE_ARRANGE) {
-                    action = action.max(Action::Arrange);
+                } else if within(ZONE_ALL) {
+                    self.group_device = Some(ev.trackedDeviceIndex);
+                    action = action.max(Action::GroupGrab);
+                } else if removable && within(ZONE_ROTATE) {
+                    action = action.max(Action::Rotate);
                 } else if within(ZONE_ADD) {
                     action = action.max(Action::AddDisplay);
                 } else if removable && within(ZONE_REMOVE) {
@@ -631,6 +668,11 @@ impl Screen {
                 && self.drag.take().is_some()
             {
                 action = action.max(Action::Dropped);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                && self.group_device.is_some()
+            {
+                self.group_device = None;
+                action = action.max(Action::GroupRelease);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
@@ -683,6 +725,24 @@ impl Screen {
     }
 }
 
+struct GroupDrag {
+    device: u32,
+    /// Controller position and heading when the drag started.
+    c0: [f32; 3],
+    yaw0: f32,
+    /// Every screen's placement at the start, by layout key.
+    start: HashMap<String, Placement>,
+    t0: Instant,
+    moved: bool,
+}
+
+/// Which way a controller points, as a yaw about the vertical axis (same convention as
+/// `Placement::yaw`).
+fn controller_yaw(c: &sys::HmdMatrix34_t) -> f32 {
+    let (fx, fz) = (-c.m[0][2], -c.m[2][2]);
+    fx.atan2(fz)
+}
+
 fn show(
     events: Receiver<NetEvent>,
     ctl: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
@@ -697,10 +757,19 @@ fn show(
         vr.vulkan_device_extensions(pd.as_raw() as *mut _)
     })?;
     let mut layouts = Layouts::load();
+    if layouts.space != "room" {
+        // Saved before screens were pinned to the room: convert once, so nothing jumps.
+        layouts.convert_from_standing(&vr.raw_to_standing());
+        layouts.save();
+        info!("screen layout moved to room space (it no longer follows recentring)");
+    }
     let mut host = String::from("Mac");
     let mut screens: Vec<Screen> = Vec::new();
     // Where the last "add display" was pressed, to put the new screen beside it.
     let mut add_anchor: Option<Placement> = None;
+    // Moving every screen together (the move-all button).
+    let mut group: Option<GroupDrag> = None;
+    let mut last_tap: Option<Instant> = None;
     let start = Instant::now();
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
@@ -797,11 +866,59 @@ fn show(
                     layout::snap(&mut screens[i].place, &others, eye);
                     let _ = screens[i].apply_placement(&vr);
                 }
-                arrange |= action == Action::Arrange;
+                if action == Action::GroupGrab
+                    && let Some(dev) = screens[i].group_device
+                    && let Some(c) = vr.device_pose(dev)
+                {
+                    group = Some(GroupDrag {
+                        device: dev,
+                        c0: [c.m[0][3], c.m[1][3], c.m[2][3]],
+                        yaw0: controller_yaw(&c),
+                        start: screens.iter().map(|s| (s.key.clone(), s.place)).collect(),
+                        t0: Instant::now(),
+                        moved: false,
+                    });
+                }
+                if action == Action::GroupRelease
+                    && let Some(g) = group.take()
+                {
+                    if !g.moved && g.t0.elapsed() < Duration::from_millis(450) {
+                        // A tap. Two quick taps: tidy everything into a row.
+                        if last_tap.is_some_and(|t| t.elapsed() < Duration::from_millis(700)) {
+                            arrange = true;
+                            last_tap = None;
+                        } else {
+                            last_tap = Some(Instant::now());
+                        }
+                    } else {
+                        for s in &screens {
+                            layouts.screens.insert(s.key.clone(), s.place);
+                        }
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                }
                 if action == Action::AddDisplay {
                     info!("adding a display beside {:?}", screens[i].info.name);
                     add_anchor = Some(screens[i].place);
                     let _ = ctl.send(ClientMsg::AddDisplay);
+                }
+                if action == Action::Rotate {
+                    let s = &screens[i];
+                    let portrait = s.info.width >= s.info.height; // landscape now → portrait
+                    info!(
+                        "turning {:?} to {}",
+                        s.info.name,
+                        if portrait { "portrait" } else { "landscape" }
+                    );
+                    // Same physical screen turned on its side: new width = current height.
+                    let mut p = s.place;
+                    p.width_m = s.height_m();
+                    layouts.screens.insert(s.key.clone(), p);
+                    layouts.save();
+                    let _ = ctl.send(ClientMsg::SetPortrait {
+                        display: s.info.id,
+                        portrait,
+                    });
                 }
                 if action == Action::RemoveDisplay {
                     info!("removing {:?}", screens[i].info.name);
@@ -814,6 +931,30 @@ fn show(
                         .screens
                         .insert(screens[i].key.clone(), screens[i].place);
                     dirty_since.get_or_insert(Instant::now());
+                }
+            }
+            if let Some(g) = &mut group
+                && let Some(c) = vr.device_pose(g.device)
+            {
+                // Move the whole arrangement with the controller: its position, and turning
+                // about the vertical axis (so everything stays level).
+                let now = [c.m[0][3], c.m[1][3], c.m[2][3]];
+                let dyaw = controller_yaw(&c) - g.yaw0;
+                let (sn, cs) = dyaw.sin_cos();
+                let shift = (0..3)
+                    .map(|i| (now[i] - g.c0[i]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                g.moved |= shift > 0.02 || dyaw.abs() > 0.03;
+                for s in screens.iter_mut() {
+                    if let Some(p0) = g.start.get(&s.key) {
+                        let rel = [0, 1, 2].map(|i| p0.pos[i] - g.c0[i]);
+                        let rx = rel[0] * cs + rel[2] * sn;
+                        let rz = -rel[0] * sn + rel[2] * cs;
+                        s.place.pos = [now[0] + rx, now[1] + rel[1], now[2] + rz];
+                        s.place.yaw = p0.yaw + dyaw;
+                        let _ = s.apply_placement(&vr);
+                    }
                 }
             }
             if arrange {

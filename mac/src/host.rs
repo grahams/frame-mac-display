@@ -209,16 +209,23 @@ impl Drop for MainThreadDisplays {
 
 fn create_virtual_displays(s: &Settings) -> Result<MainThreadDisplays> {
     let (slots, res, fps) = (s.slots(), s.resolution, s.fps);
+    let portrait: Vec<bool> = slots.iter().map(|&n| s.is_portrait(n)).collect();
     let made: Arc<Mutex<Option<Result<Vec<VirtualDisplay>>>>> = Arc::default();
     let out = made.clone();
     DispatchQueue::main().exec_sync(move || {
         let r = slots
             .iter()
-            .map(|&slot| {
+            .zip(portrait)
+            .map(|(&slot, tall)| {
+                let (w, h) = if tall {
+                    (res.height, res.width)
+                } else {
+                    (res.width, res.height)
+                };
                 VirtualDisplay::create(
                     &format!("Frame Display {slot}"),
-                    res.width,
-                    res.height,
+                    w,
+                    h,
                     fps as f64,
                     res.hidpi,
                     0x1000 + slot - 1, // the serial number macOS remembers the arrangement by
@@ -418,6 +425,12 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                         if let Some(slot) = streams.get(display as usize).and_then(|s| s.slot) {
                             info!("headset: remove Frame Display {slot}");
                             app.update_settings(|s| s.remove_slot(slot));
+                        }
+                    }
+                    ClientMsg::SetPortrait { display, portrait } => {
+                        if let Some(slot) = streams.get(display as usize).and_then(|s| s.slot) {
+                            info!("headset: Frame Display {slot} → {}", if portrait { "portrait" } else { "landscape" });
+                            app.update_settings(|s| s.set_portrait(slot, portrait));
                         }
                     }
                     other => info!("client: {other:?} (not handled yet)"),

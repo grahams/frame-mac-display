@@ -32,6 +32,11 @@ const LIB_PATHS: &[&str] = &[
 
 pub type OverlayHandle = VROverlayHandle_t;
 
+/// The space screens live in: SteamVR's raw tracking space, fixed to the room. The standing
+/// space would move them whenever you recentre (hold the Steam button).
+pub const ROOM: ETrackingUniverseOrigin =
+    ETrackingUniverseOrigin_ETrackingUniverseOrigin_TrackingUniverseRawAndUncalibrated;
+
 pub struct Vr {
     _lib: libloading::Library,
     shutdown: unsafe extern "C" fn(),
@@ -140,12 +145,7 @@ impl Vr {
         let mut poses: [TrackedDevicePose_t; 1] = unsafe { std::mem::zeroed() };
         call!(
             self.system,
-            GetDeviceToAbsoluteTrackingPose(
-                ETrackingUniverseOrigin_ETrackingUniverseOrigin_TrackingUniverseStanding,
-                0.0,
-                poses.as_mut_ptr(),
-                1
-            )
+            GetDeviceToAbsoluteTrackingPose(ROOM, 0.0, poses.as_mut_ptr(), 1)
         );
         poses[0]
             .bPoseIsValid
@@ -153,17 +153,35 @@ impl Vr {
     }
 
     /// Returns true if SteamVR asked us to quit.
+    #[allow(non_upper_case_globals)]
     pub fn poll_quit(&self) -> bool {
         let mut ev: VREvent_t = unsafe { std::mem::zeroed() };
         while call!(
             self.system,
             PollNextEvent(&mut ev, std::mem::size_of::<VREvent_t>() as u32)
         ) {
-            if ev.eventType == EVREventType_EVREventType_VREvent_Quit {
-                return true;
+            match ev.eventType {
+                EVREventType_EVREventType_VREvent_Quit => return true,
+                // Recentring (holding the Steam button) moves the standing/seated spaces, not
+                // ROOM: logged to confirm screens stay put.
+                EVREventType_EVREventType_VREvent_StandingZeroPoseReset
+                | EVREventType_EVREventType_VREvent_SeatedZeroPoseReset
+                | EVREventType_EVREventType_VREvent_ChaperoneUniverseHasChanged => {
+                    tracing::info!(
+                        "SteamVR recentred (event {}); screens stay where they are",
+                        ev.eventType
+                    )
+                }
+                _ => {}
             }
         }
         false
+    }
+
+    /// Standing space in terms of ROOM: maps a raw (room) pose to a standing one. Used once to
+    /// move layouts saved in standing space (before ROOM) into the room.
+    pub fn raw_to_standing(&self) -> HmdMatrix34_t {
+        call!(self.system, GetRawZeroPoseToStandingAbsoluteTrackingPose())
     }
 
     pub fn create_overlay(&self, key: &str, name: &str) -> Result<OverlayHandle> {
@@ -201,14 +219,7 @@ impl Vr {
     pub fn set_transform(&self, h: OverlayHandle, m: &HmdMatrix34_t) -> Result<()> {
         let mut m = *m;
         overlay_err(
-            call!(
-                self.overlay,
-                SetOverlayTransformAbsolute(
-                    h,
-                    ETrackingUniverseOrigin_ETrackingUniverseOrigin_TrackingUniverseStanding,
-                    &mut m
-                )
-            ),
+            call!(self.overlay, SetOverlayTransformAbsolute(h, ROOM, &mut m)),
             "SetOverlayTransformAbsolute",
         )
     }
@@ -276,12 +287,7 @@ impl Vr {
             unsafe { std::mem::zeroed() };
         call!(
             self.system,
-            GetDeviceToAbsoluteTrackingPose(
-                ETrackingUniverseOrigin_ETrackingUniverseOrigin_TrackingUniverseStanding,
-                0.0,
-                poses.as_mut_ptr(),
-                poses.len() as u32
-            )
+            GetDeviceToAbsoluteTrackingPose(ROOM, 0.0, poses.as_mut_ptr(), poses.len() as u32)
         );
         let p = poses.get(device as usize)?;
         p.bPoseIsValid.then_some(p.mDeviceToAbsoluteTracking)

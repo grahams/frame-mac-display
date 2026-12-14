@@ -113,6 +113,11 @@ pub enum ClientMsg {
     RemoveDisplay {
         display: DisplayId,
     },
+    /// Turn a virtual display to portrait (taller than wide) or back to landscape.
+    SetPortrait {
+        display: DisplayId,
+        portrait: bool,
+    },
 }
 
 /// Messages from the Mac (host) to the Frame (client).
