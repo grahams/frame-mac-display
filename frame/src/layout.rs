@@ -203,30 +203,6 @@ pub fn viewer(hmd: Option<&HmdMatrix34_t>) -> ([f32; 3], f32) {
     }
 }
 
-/// Where a screen goes when the viewer has moved from `from` to `to` (eye position and
-/// heading, as `viewer` gives them): the whole arrangement keeps its shape around you,
-/// turned to face the way you face now and at the same height relative to your eyes.
-pub fn carry(p: &Placement, from: ([f32; 3], f32), to: ([f32; 3], f32)) -> Placement {
-    let dyaw = to.1 - from.1;
-    let (sn, cs) = dyaw.sin_cos();
-    let rel = [0, 1, 2].map(|i| p.pos[i] - from.0[i]);
-    let mut q = *p;
-    q.pos = [
-        to.0[0] + rel[0] * cs + rel[2] * sn,
-        to.0[1] + rel[1],
-        to.0[2] - rel[0] * sn + rel[2] * cs,
-    ];
-    q.yaw = p.yaw + dyaw;
-    q
-}
-
-/// Whether the viewer has moved or turned enough that screens should come along.
-pub fn moved_enough(from: ([f32; 3], f32), to: ([f32; 3], f32)) -> bool {
-    let turn = (to.1 - from.1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-        - std::f32::consts::PI;
-    (to.0[0] - from.0[0]).hypot(to.0[2] - from.0[2]) > 0.4 || turn.abs() > 0.5
-}
-
 /// How far left of straight ahead a point is, in radians (positive = to the left).
 pub fn bearing(eye: [f32; 3], fwd_yaw: f32, pos: [f32; 3]) -> f32 {
     let a = (pos[0] - eye[0]).atan2(pos[2] - eye[2]) - fwd_yaw;
@@ -739,35 +715,6 @@ mod tests {
         assert!(b[0] > b[1] && b[1] > b[2], "{b:?}");
         assert!(b[1].abs() < 1e-4);
         assert!(ps.iter().all(|p| (p.pos[1] - ps[0].pos[1]).abs() < 1e-6));
-    }
-
-    #[test]
-    fn screens_come_along_keeping_their_shape() {
-        // a screen 1.2 m straight ahead (looking down -Z), facing you
-        let from = ([0.0, 1.4, 0.0], std::f32::consts::PI);
-        let mut p = Placement::new([0.0, 1.3, -1.2], 1.0);
-        p.face(from.0);
-        // walk 3 m to the right, sit lower, turn to face +X
-        let to = ([3.0, 1.0, 0.5], std::f32::consts::FRAC_PI_2);
-        assert!(moved_enough(from, to));
-        let q = carry(&p, from, to);
-        // still 1.2 m straight ahead (now +X), 10 cm below the eyes, facing you
-        assert!(
-            (q.pos[0] - 4.2).abs() < 1e-4 && (q.pos[2] - 0.5).abs() < 1e-4,
-            "{:?}",
-            q.pos
-        );
-        assert!((q.pos[1] - 0.9).abs() < 1e-5);
-        let mut f = q;
-        f.face(to.0);
-        let d = (f.yaw - q.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-            - std::f32::consts::PI;
-        assert!(d.abs() < 1e-4);
-        // a small shuffle doesn't count
-        assert!(!moved_enough(
-            from,
-            ([0.1, 1.4, 0.1], std::f32::consts::PI + 0.1)
-        ));
     }
 
     #[test]

@@ -1552,6 +1552,15 @@ impl Screen {
         self.nudged = true;
     }
 
+    /// Where this screen's tuck-away button is, in the room (the restore icon goes there).
+    fn stash_button_pos(&self) -> [f32; 3] {
+        let bar_h = BAR_W_M * BAR_PX.1 as f32 / BAR_PX.0 as f32;
+        let m = self.place.bar_transform(self.height_m(), bar_h).m;
+        let x = ((ZONE_STASH.0 + ZONE_STASH.1) / 2.0 / BAR_PX.0 as f32 - 0.5) * BAR_W_M;
+        // a little in front of the bar, towards you
+        [0, 1, 2].map(|r| m[r][3] + m[r][0] * x + m[r][2] * 0.02)
+    }
+
     /// Light/dark changed: draw this screen's controls again (a handful of uploads, once).
     fn retheme(&mut self, vr: &Vr) {
         let _ = vr.set_raw_once(
@@ -1609,8 +1618,14 @@ impl Screen {
     }
 }
 
-struct GhostHold {
+/// Dragging the restore icon (a quick tap instead brings the screens back).
+struct IconDrag {
     device: u32,
+    /// The icon's position in the controller's own frame.
+    offset: [f32; 3],
+    start: [f32; 3],
+    t0: Instant,
+    moved: bool,
 }
 
 /// The restore icon at `pos`, upright, turned to face the headset.
@@ -1712,7 +1727,7 @@ fn show(
     // Turning a display restarts the session; ignore repeat taps meanwhile.
     let mut rotate_sent: Option<Instant> = None;
     // Tucking all screens away behind a restore icon.
-    let mut ghost: Option<GhostHold> = None;
+    let mut icon_drag: Option<IconDrag> = None;
     let mut hidden = layouts.hidden;
     let mut stash_pos = layouts.stash.unwrap_or([0.0, 1.2, -0.6]);
     let stash = vr.create_overlay("frame-mac-display.stash", "Frame Display (tucked away)")?;
@@ -2018,24 +2033,22 @@ fn show(
                         portrait,
                     });
                 }
-                if action == Action::StashPress
-                    && let Some(dev) = screens[i].stash_device
-                {
-                    // every screen goes; the restore icon follows the controller until let go
-                    ghost = Some(GhostHold { device: dev });
-                    layouts.stash_view = Some(layout::viewer(vr.hmd_pose().as_ref()));
+                if action == Action::StashPress {
+                    // every screen goes; the restore icon stays where the button was
+                    stash_pos = screens[i].stash_button_pos();
+                    screens[i].stash_device = None;
                     hidden = true;
                     for s in screens.iter_mut() {
                         s.set_hidden(&vr, true);
                     }
+                    place_stash(&vr, stash, stash_pos);
                     let _ = vr.show(stash);
-                }
-                if action == Action::StashRelease && ghost.take().is_some() {
-                    // leave the restore icon where it was dropped
                     layouts.hidden = true;
                     layouts.stash = Some(stash_pos);
                     dirty_since.get_or_insert(Instant::now());
-                    info!("screens tucked away; click the icon to bring them back");
+                    info!(
+                        "screens tucked away; tap the icon to bring them back, drag it to move it"
+                    );
                 }
                 if action == Action::RemoveDisplay {
                     info!("removing {:?}", screens[i].info.name);
@@ -2052,55 +2065,53 @@ fn show(
             }
             // Numbers on every screen while one is being moved, to arrange them by.
             let arranging = group.is_some() || screens.iter().any(|s| s.drag.is_some());
-            // While the tuck-away button is held, the restore icon follows the controller.
-            if let Some(g) = &ghost
-                && let Some(c) = vr.device_pose(g.device)
-            {
-                let now = [c.m[0][3], c.m[1][3], c.m[2][3]];
-                // just above the controller tip, off the laser's line
-                stash_pos = [0, 1, 2].map(|k| now[k] + c.m[k][1] * 0.07 - c.m[k][2] * 0.04);
-                place_stash(&vr, stash, stash_pos);
-            }
-            // Clicking the restore icon brings every screen back.
+            // The restore icon: a quick tap brings the screens back where they were; held and
+            // dragged, it moves (and stays tucked away).
             while let Some(ev) = vr.poll_overlay_event(stash) {
-                if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
-                    && ghost.is_some()
-                {
-                    // let go while pointing at the icon itself
-                    ghost = None;
-                    for s in screens.iter_mut() {
-                        s.stash_device = None;
+                if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+                    let dev = ev.trackedDeviceIndex;
+                    if let Some(c) = vr.device_pose(dev) {
+                        let cm = c.m;
+                        let rel = [0, 1, 2].map(|i| stash_pos[i] - cm[i][3]);
+                        icon_drag = Some(IconDrag {
+                            device: dev,
+                            offset: [0, 1, 2].map(|i| (0..3).map(|r| cm[r][i] * rel[r]).sum()),
+                            start: stash_pos,
+                            t0: Instant::now(),
+                            moved: false,
+                        });
                     }
-                    layouts.hidden = true;
-                    layouts.stash = Some(stash_pos);
-                    dirty_since.get_or_insert(Instant::now());
-                    info!("screens tucked away; click the icon to bring them back");
-                } else if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonDown
-                    && ghost.is_none()
+                } else if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                    && let Some(d) = icon_drag.take()
                 {
-                    hidden = false;
-                    layouts.hidden = false;
-                    vr.hide(stash);
-                    // Moved since tucking them away (to the couch, say)? They come along,
-                    // arranged around you as before.
-                    let now = layout::viewer(vr.hmd_pose().as_ref());
-                    if let Some(from) = layouts.stash_view.take()
-                        && layout::moved_enough(from, now)
-                    {
+                    if d.moved || d.t0.elapsed() > Duration::from_millis(500) {
+                        layouts.stash = Some(stash_pos);
+                        dirty_since.get_or_insert(Instant::now());
+                    } else {
+                        hidden = false;
+                        layouts.hidden = false;
+                        vr.hide(stash);
                         for s in screens.iter_mut() {
-                            s.place = layout::carry(&s.place, from, now);
-                            let _ = s.apply_placement(&vr);
-                            layouts.screens.insert(s.key.clone(), s.place);
+                            s.set_hidden(&vr, false);
+                            s.last_hover = Instant::now();
                         }
-                        info!("screens brought to where you are now");
+                        dirty_since.get_or_insert(Instant::now());
+                        info!("screens back");
                     }
-                    for s in screens.iter_mut() {
-                        s.set_hidden(&vr, false);
-                        s.last_hover = Instant::now();
-                    }
-                    dirty_since.get_or_insert(Instant::now());
-                    info!("screens back");
                 }
+            }
+            if let Some(d) = &mut icon_drag
+                && let Some(c) = vr.device_pose(d.device)
+            {
+                let cm = c.m;
+                stash_pos = [0, 1, 2]
+                    .map(|r| cm[r][3] + (0..3).map(|i| cm[r][i] * d.offset[i]).sum::<f32>());
+                let shift: f32 = (0..3)
+                    .map(|i| (stash_pos[i] - d.start[i]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                d.moved |= shift > 0.015;
+                place_stash(&vr, stash, stash_pos);
             }
             for s in screens.iter_mut() {
                 s.show_badge(&vr, arranging && !hidden);
@@ -2407,7 +2418,7 @@ fn show(
             let busy = !layouts.summon
                 || menu.dragging()
                 || group.is_some()
-                || ghost.is_some()
+                || icon_drag.is_some()
                 || screens
                     .iter()
                     .any(|s| s.drag.is_some() || s.group_device.is_some());
@@ -2490,7 +2501,7 @@ fn show(
                 if hidden {
                     hidden = false;
                     layouts.hidden = false;
-                    ghost = None;
+                    icon_drag = None;
                     vr.hide(stash);
                     for s in screens.iter_mut() {
                         s.set_hidden(&vr, false);
