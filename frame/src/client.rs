@@ -27,8 +27,8 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_PX: (u32, u32) = (1268, 72);
-const BAR_W_M: f32 = 0.62;
+const BAR_PX: (u32, u32) = (1176, 72);
+const BAR_W_M: f32 = 0.575;
 /// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
@@ -37,11 +37,10 @@ const ZONE_TURN: (f32, f32) = (440.0, 524.0);
 const ZONE_STICK: (f32, f32) = (532.0, 616.0);
 const ZONE_CURVE: (f32, f32) = (624.0, 708.0);
 const ZONE_ALL: (f32, f32) = (716.0, 800.0);
-const ZONE_BARS: (f32, f32) = (808.0, 892.0);
-const ZONE_STASH: (f32, f32) = (900.0, 984.0);
-const ZONE_ROTATE: (f32, f32) = (992.0, 1076.0);
-const ZONE_ADD: (f32, f32) = (1084.0, 1168.0);
-const ZONE_REMOVE: (f32, f32) = (1176.0, 1260.0);
+const ZONE_STASH: (f32, f32) = (808.0, 892.0);
+const ZONE_ROTATE: (f32, f32) = (900.0, 984.0);
+const ZONE_ADD: (f32, f32) = (992.0, 1076.0);
+const ZONE_REMOVE: (f32, f32) = (1084.0, 1168.0);
 /// Curve button steps (OpenVR curvature: the fraction of a circle the screen would span).
 const CURVE_STEPS: [f32; 4] = [0.0, 0.08, 0.16, 0.25];
 /// Size readout: shown this long after the last resize.
@@ -539,7 +538,7 @@ struct Screen {
 ///   [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
 /// The tooltip for the bar button under `x` (bar pixels), if any.
-fn tip_for(x: f32, removable: bool, pinned: bool) -> Option<usize> {
+fn tip_for(x: f32, removable: bool) -> Option<usize> {
     use crate::art::tip;
     let within = |(x0, x1): (f32, f32)| x >= x0 && x <= x1;
     Some(if within(ZONE_MINUS) {
@@ -556,12 +555,6 @@ fn tip_for(x: f32, removable: bool, pinned: bool) -> Option<usize> {
         tip::CURVE
     } else if within(ZONE_ALL) {
         tip::MOVE_ALL
-    } else if within(ZONE_BARS) {
-        if pinned {
-            tip::FADE_BARS
-        } else {
-            tip::PIN_BARS
-        }
     } else if within(ZONE_STASH) {
         tip::TUCK
     } else if removable && within(ZONE_ROTATE) {
@@ -586,7 +579,6 @@ fn tip_zone_mid(k: usize) -> f32 {
         tip::CURVE => ZONE_CURVE,
         tip::STICK => ZONE_STICK,
         tip::MOVE_ALL => ZONE_ALL,
-        tip::FADE_BARS | tip::PIN_BARS => ZONE_BARS,
         tip::TUCK => ZONE_STASH,
         tip::ROTATE => ZONE_ROTATE,
         tip::ADD => ZONE_ADD,
@@ -595,8 +587,7 @@ fn tip_zone_mid(k: usize) -> f32 {
     (z.0 + z.1) / 2.0
 }
 
-/// `pinned`: bars always shown (the bars button shows an open eye) or fading (struck through).
-fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
+fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const INK: [f32; 3] = crate::art::INK;
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
     const LAVENDER: [f32; 3] = [201.0, 184.0, 255.0];
@@ -616,11 +607,6 @@ fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
         (ZONE_CURVE, [238.0, 204.0, 250.0], 14.0),
         (ZONE_STICK, [196.0, 226.0, 178.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
-        (
-            ZONE_BARS,
-            if pinned { WHITE } else { [226.0, 226.0, 238.0] },
-            14.0,
-        ),
         (ZONE_STASH, LAVENDER, 14.0),
         (ZONE_ADD, MINT, 14.0),
     ];
@@ -735,33 +721,6 @@ fn bar_image(removable: bool, armed: bool, pinned: bool) -> Vec<u8> {
             ty - dy * 7.0 + dx * 6.0,
             2.5,
         );
-    }
-    // bars: an eye, open while the bars stay, struck through while they fade away
-    let (hx, ew, eh) = (mid(ZONE_BARS), 22.0, 12.0);
-    let lid = |x: f32| eh * (1.0 - (x / ew).powi(2)).max(0.0);
-    for k in 0..14 {
-        let (x0, x1) = (
-            -ew + k as f32 * ew * 2.0 / 14.0,
-            -ew + (k + 1) as f32 * ew * 2.0 / 14.0,
-        );
-        line(hx + x0, cy - lid(x0), hx + x1, cy - lid(x1), 2.5);
-        line(hx + x0, cy + lid(x0), hx + x1, cy + lid(x1), 2.5);
-    }
-    for k in 0..12 {
-        let (a0, a1) = (
-            k as f32 / 12.0 * std::f32::consts::TAU,
-            (k + 1) as f32 / 12.0 * std::f32::consts::TAU,
-        );
-        line(
-            hx + 5.0 * a0.cos(),
-            cy + 5.0 * a0.sin(),
-            hx + 5.0 * a1.cos(),
-            cy + 5.0 * a1.sin(),
-            2.6,
-        );
-    }
-    if !pinned {
-        line(hx - 17.0, cy + 17.0, hx + 17.0, cy - 17.0, 3.5);
     }
     // tuck away: three little screens dropping into a tray
     let sx = mid(ZONE_STASH);
@@ -1013,8 +972,6 @@ enum Action {
     /// follows the controller and stays where it is dropped.
     StashPress,
     StashRelease,
-    /// Bars button: always show the control bars, or fade them until pointed at.
-    BarsToggle,
 }
 
 impl Screen {
@@ -1050,7 +1007,7 @@ impl Screen {
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
         vr.set_raw_once(
             bar,
-            &mut bar_image(info.kind == proto::DisplayKind::Virtual, false, false),
+            &mut bar_image(info.kind == proto::DisplayKind::Virtual, false),
             BAR_PX.0,
             BAR_PX.1,
         )?;
@@ -1444,7 +1401,7 @@ impl Screen {
             if t == sys::EVREventType_EVREventType_VREvent_MouseMove
                 || t == sys::EVREventType_EVREventType_VREvent_MouseEnter
             {
-                self.tip_want = tip_for(unsafe { ev.data.mouse }.x, removable, self.pinned);
+                self.tip_want = tip_for(unsafe { ev.data.mouse }.x, removable);
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseLeave {
                 self.tip_want = None;
             }
@@ -1476,8 +1433,6 @@ impl Screen {
                 } else if within(ZONE_STICK) {
                     // held: the thumbstick moves the screen until the trigger is let go
                     self.stick_hold = true;
-                } else if within(ZONE_BARS) {
-                    action = action.max(Action::BarsToggle);
                 } else if removable && within(ZONE_ROTATE) {
                     action = action.max(Action::Rotate);
                 } else if within(ZONE_ADD) {
@@ -1636,7 +1591,7 @@ impl Screen {
         let removable = self.info.kind == proto::DisplayKind::Virtual;
         let _ = vr.set_raw_once(
             self.bar,
-            &mut bar_image(removable, self.remove_armed.is_some(), self.pinned),
+            &mut bar_image(removable, self.remove_armed.is_some()),
             BAR_PX.0,
             BAR_PX.1,
         );
@@ -2081,22 +2036,6 @@ fn show(
                     layouts.stash = Some(stash_pos);
                     dirty_since.get_or_insert(Instant::now());
                     info!("screens tucked away; click the icon to bring them back");
-                }
-                if action == Action::BarsToggle {
-                    layouts.bars_pinned = !layouts.bars_pinned;
-                    info!(
-                        "control bars {}",
-                        if layouts.bars_pinned {
-                            "always shown"
-                        } else {
-                            "fade until pointed at"
-                        }
-                    );
-                    for s in screens.iter_mut() {
-                        s.pinned = layouts.bars_pinned;
-                        s.upload_bar_if(&vr, true);
-                    }
-                    dirty_since.get_or_insert(Instant::now());
                 }
                 if action == Action::RemoveDisplay {
                     info!("removing {:?}", screens[i].info.name);
@@ -2699,11 +2638,7 @@ mod tests {
         if std::env::var_os("BAR_DARK").is_some() {
             crate::art::set_dark(true);
         }
-        let img = super::bar_image(
-            true,
-            std::env::var_os("BAR_ARMED").is_some(),
-            std::env::var_os("BAR_PINNED").is_some(),
-        );
+        let img = super::bar_image(true, std::env::var_os("BAR_ARMED").is_some());
         let (w, h) = super::BAR_PX;
         let mid = (((h / 2) * w + w / 4) * 4) as usize;
         assert_eq!(img[mid + 3], 255);

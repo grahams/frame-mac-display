@@ -271,7 +271,7 @@ mod tests {
 /// Tooltip labels, one row each in `tooltips.mask` (rendered by
 /// packaging/icon/make_tooltips.py, same order).
 pub const TIP_PX: (u32, u32) = (420, 64);
-pub const TIPS: usize = 13;
+pub const TIPS: usize = 11;
 pub mod tip {
     pub const SMALLER: usize = 0;
     pub const BIGGER: usize = 1;
@@ -279,13 +279,11 @@ pub mod tip {
     pub const TURN: usize = 3;
     pub const CURVE: usize = 4;
     pub const MOVE_ALL: usize = 5;
-    pub const FADE_BARS: usize = 6;
-    pub const PIN_BARS: usize = 7;
-    pub const TUCK: usize = 8;
-    pub const ROTATE: usize = 9;
-    pub const ADD: usize = 10;
-    pub const REMOVE: usize = 11;
-    pub const STICK: usize = 12;
+    pub const TUCK: usize = 6;
+    pub const ROTATE: usize = 7;
+    pub const ADD: usize = 8;
+    pub const REMOVE: usize = 9;
+    pub const STICK: usize = 10;
 }
 static TIP_MASK: &[u8] = include_bytes!("../assets/tooltips.mask");
 

@@ -17,8 +17,6 @@ LABELS = [
     "Hold to turn",
     "Curve",
     "Move all screens",
-    "Fade the controls",
-    "Always show controls",
     "Tuck screens away",
     "Portrait / landscape",
     "Add a display",

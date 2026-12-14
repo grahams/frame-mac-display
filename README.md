@@ -101,7 +101,6 @@ scrolls). Under each screen is its control bar, faded almost to nothing until yo
 | **Stick move** (sage) | Hold the trigger on it, then push the thumbstick: left/right slides the screen around you, up/down raises or lowers it. |
 | **Curve** (orchid) | Flat → slight → medium → strong. Thumbstick left/right on the bar fine-tunes. |
 | **Move all** (sky) | Hold to move every screen together. Tap twice to lay them out in a neat row. |
-| **Bars** (eye) | Control bars stay faded until you point at one (eye struck through), or always stay solid (open eye). |
 | **Tuck away** (lavender) | Every screen hides behind a small icon that follows your controller; drop it anywhere. Click the icon to bring them back. If you've moved (desk → couch), they come back arranged around where you are now. |
 | **Rotate** (peach) | Portrait / landscape (virtual displays). |
 | **Add** (mint) | Adds a virtual display next to this one. |
