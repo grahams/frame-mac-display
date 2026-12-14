@@ -1,0 +1,303 @@
+//! Menu bar UI: an icon in the menu bar whose menu shows the connection and the streamed
+//! displays, and holds the settings. The menu is rebuilt every time it opens.
+
+use std::sync::Arc;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
+    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWorkspace,
+};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSSize, NSString, NSURL};
+use objc2_service_management::{SMAppService, SMAppServiceStatus};
+use tracing::warn;
+
+use crate::input;
+use crate::settings::{App, Connection, Resolution, log_path};
+
+const QUALITY: [(&str, u32); 3] = [
+    ("Standard (20 Mbit/s)", 20),
+    ("High (40 Mbit/s)", 40),
+    ("Maximum (80 Mbit/s)", 80),
+];
+
+pub struct Ivars {
+    app: Arc<App>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FMDMenuController"]
+    #[ivars = Ivars]
+    pub struct MenuController;
+
+    unsafe impl NSObjectProtocol for MenuController {}
+
+    unsafe impl NSMenuDelegate for MenuController {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            self.rebuild(menu);
+        }
+    }
+
+    impl MenuController {
+        #[unsafe(method(toggleMirror:))]
+        fn toggle_mirror(&self, _sender: &NSMenuItem) {
+            self.ivars().app.update_settings(|s| s.mirror_main = !s.mirror_main);
+        }
+
+        #[unsafe(method(setVirtualCount:))]
+        fn set_virtual_count(&self, sender: &NSMenuItem) {
+            let n = sender.tag() as u32;
+            self.ivars().app.update_settings(|s| s.virtual_displays = n);
+        }
+
+        #[unsafe(method(setResolution:))]
+        fn set_resolution(&self, sender: &NSMenuItem) {
+            if let Some(r) = Resolution::PRESETS.get(sender.tag() as usize) {
+                let r = *r;
+                self.ivars().app.update_settings(|s| s.resolution = r);
+            }
+        }
+
+        #[unsafe(method(setQuality:))]
+        fn set_quality(&self, sender: &NSMenuItem) {
+            if let Some((_, mbps)) = QUALITY.get(sender.tag() as usize) {
+                let mbps = *mbps;
+                self.ivars().app.update_settings(|s| s.bitrate_mbps = mbps);
+            }
+        }
+
+        #[unsafe(method(askAccessibility:))]
+        fn ask_accessibility(&self, _sender: &NSMenuItem) {
+            input::accessibility_trusted(true);
+        }
+
+        #[unsafe(method(toggleLogin:))]
+        fn toggle_login(&self, _sender: &NSMenuItem) {
+            unsafe {
+                let svc = SMAppService::mainAppService();
+                let r = if svc.status() == SMAppServiceStatus::Enabled { svc.unregisterAndReturnError() } else { svc.registerAndReturnError() };
+                if let Err(e) = r {
+                    warn!("Open at Login: {}", e.localizedDescription());
+                }
+            }
+        }
+
+        #[unsafe(method(showLog:))]
+        fn show_log(&self, _sender: &NSMenuItem) {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&log_path().to_string_lossy()));
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
+
+        #[unsafe(method(noop:))]
+        fn noop(&self, _sender: &NSMenuItem) {}
+
+        #[unsafe(method(quit:))]
+        fn quit(&self, _sender: &NSMenuItem) {
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+    }
+);
+
+impl MenuController {
+    fn new(app: Arc<App>, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars { app });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn item(
+        &self,
+        title: &str,
+        action: Option<Sel>,
+        tag: isize,
+        checked: bool,
+    ) -> Retained<NSMenuItem> {
+        let mtm = self.mtm();
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                action,
+                &NSString::new(),
+            )
+        };
+        if action.is_some() {
+            unsafe { item.setTarget(Some(self as &AnyObject)) };
+        } else {
+            item.setEnabled(false);
+        }
+        item.setTag(tag);
+        item.setState(if checked {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        item
+    }
+
+    fn info(&self, menu: &NSMenu, title: &str) {
+        menu.addItem(&self.item(title, None, 0, false));
+    }
+
+    fn submenu(&self, menu: &NSMenu, title: &str, items: Vec<Retained<NSMenuItem>>) {
+        let mtm = self.mtm();
+        let sub = NSMenu::new(mtm);
+        for i in &items {
+            sub.addItem(i);
+        }
+        let parent = self.item(title, Some(sel!(noop:)), 0, false);
+        parent.setEnabled(true);
+        parent.setSubmenu(Some(&sub));
+        menu.addItem(&parent);
+    }
+
+    fn rebuild(&self, menu: &NSMenu) {
+        let mtm = self.mtm();
+        let app = &self.ivars().app;
+        let s = app.settings();
+        let st = app.status.lock().unwrap().clone();
+        menu.removeAllItems();
+
+        self.info(menu, "Frame Display");
+        match &st.connection {
+            Connection::Waiting => self.info(menu, "Waiting for your Steam Frame…"),
+            Connection::Connected { device, address } => {
+                self.info(menu, &format!("Connected to {device} ({address})"));
+                self.info(
+                    menu,
+                    &format!(
+                        "{} displays · {:.0} fps · {:.1} Mbit/s",
+                        st.displays.len(),
+                        st.fps,
+                        st.mbps
+                    ),
+                );
+                for d in &st.displays {
+                    self.info(menu, &format!("    {d}"));
+                }
+            }
+        }
+        if let Some(e) = &st.error {
+            self.info(
+                menu,
+                &format!("⚠︎ {}", e.chars().take(80).collect::<String>()),
+            );
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        menu.addItem(&self.item(
+            "Show Mac Display in Headset",
+            Some(sel!(toggleMirror:)),
+            0,
+            s.mirror_main,
+        ));
+        let counts = (0..=4)
+            .map(|n| {
+                let t = match n {
+                    0 => "None".to_string(),
+                    1 => "1 display".to_string(),
+                    n => format!("{n} displays"),
+                };
+                self.item(
+                    &t,
+                    Some(sel!(setVirtualCount:)),
+                    n,
+                    s.virtual_displays == n as u32,
+                )
+            })
+            .collect();
+        self.submenu(
+            menu,
+            &format!("Virtual Displays: {}", s.virtual_displays),
+            counts,
+        );
+        let res = Resolution::PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                self.item(
+                    &r.label(),
+                    Some(sel!(setResolution:)),
+                    i as isize,
+                    *r == s.resolution,
+                )
+            })
+            .collect();
+        self.submenu(menu, &format!("Resolution: {}", s.resolution.label()), res);
+        let q = QUALITY
+            .iter()
+            .enumerate()
+            .map(|(i, (t, m))| {
+                self.item(t, Some(sel!(setQuality:)), i as isize, *m == s.bitrate_mbps)
+            })
+            .collect();
+        self.submenu(menu, "Quality", q);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        if !input::accessibility_trusted(false) {
+            menu.addItem(&self.item(
+                "Allow Clicks from the Headset…",
+                Some(sel!(askAccessibility:)),
+                0,
+                false,
+            ));
+        }
+        let login =
+            unsafe { SMAppService::mainAppService().status() } == SMAppServiceStatus::Enabled;
+        menu.addItem(&self.item("Open at Login", Some(sel!(toggleLogin:)), 0, login));
+        menu.addItem(&self.item("Show Log", Some(sel!(showLog:)), 0, false));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let quit = self.item("Quit Frame Display", Some(sel!(quit:)), 0, false);
+        quit.setKeyEquivalent(&NSString::from_str("q"));
+        menu.addItem(&quit);
+    }
+}
+
+fn status_icon() -> Option<Retained<NSImage>> {
+    // Bundled template image (Contents/Resources/StatusIcon.png, drawn at 2×).
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.parent()?.join("Resources/StatusIcon.png");
+    let img =
+        NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))?;
+    img.setSize(NSSize {
+        width: 18.0,
+        height: 18.0,
+    });
+    img.setTemplate(true);
+    Some(img)
+}
+
+/// Run the menu bar app on the main thread (never returns).
+pub fn run(app: Arc<App>, show_menu: bool) {
+    let mtm = MainThreadMarker::new().expect("UI must run on the main thread");
+    let nsapp = NSApplication::sharedApplication(mtm);
+    nsapp.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let _keep: Option<(
+        Retained<NSStatusItem>,
+        Retained<MenuController>,
+        Retained<NSMenu>,
+    )> = show_menu.then(|| {
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            match status_icon() {
+                Some(img) => button.setImage(Some(&img)),
+                None => button.setTitle(&NSString::from_str("◫")),
+            }
+            button.setToolTip(Some(&NSString::from_str("Frame Display")));
+        }
+        let controller = MenuController::new(app, mtm);
+        let menu = NSMenu::new(mtm);
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+        controller.rebuild(&menu);
+        item.setMenu(Some(&menu));
+        (item, controller, menu)
+    });
+    nsapp.run();
+}

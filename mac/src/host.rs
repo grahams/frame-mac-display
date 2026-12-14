@@ -1,71 +1,61 @@
-//! The host: waits for the Frame, then streams the Mac's main display to it.
+//! The streaming host: advertises itself, waits for the Frame, then streams the main display
+//! and the virtual displays to it, and injects the Frame's pointer input.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use dispatch2::DispatchQueue;
 use proto::{ClientMsg, DisplayInfo, DisplayKind, HostMsg};
 use tracing::{info, warn};
 
 use crate::capture::{self, Capture};
 use crate::encode::{EncodedFrame, Encoder};
+use crate::input::{self, Injector};
+use crate::settings::{App, Connection, Settings};
+use crate::virtual_display::VirtualDisplay;
 
-fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
+/// Close code telling the Frame to reconnect at once (settings changed).
+pub const CLOSE_RECONFIGURE: u32 = 1;
+
+pub fn computer_name() -> String {
+    std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Mac".into())
 }
 
-pub struct Settings {
-    pub port: u16,
-    pub fps: u32,
-    pub bitrate: u32,
-    pub max_width: u32,
+/// Run the host forever (on its own thread; the main thread runs the menu bar).
+pub fn run(app: Arc<App>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async move {
+        loop {
+            if let Err(e) = serve(&app).await {
+                warn!("host: {e:#}");
+                app.set_status(|s| s.error = Some(format!("{e:#}")));
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
 }
 
-pub fn run(args: Vec<String>) -> Result<()> {
-    if args.first().map(String::as_str) == Some("--help") {
-        eprintln!(
-            "frame-display-mac {}\n\nUsage: frame-display-mac [--port N] [--fps N] [--mbps N] [--max-width PX]\n  Waits for the Steam Frame and streams the Mac's main display to it.",
-            env!("CARGO_PKG_VERSION")
-        );
-        return Ok(());
-    }
-    let s = Settings {
-        port: opt(&args, "--port")
-            .map(str::parse)
-            .transpose()?
-            .unwrap_or(proto::DEFAULT_PORT),
-        fps: opt(&args, "--fps")
-            .map(str::parse)
-            .transpose()?
-            .unwrap_or(60),
-        bitrate: opt(&args, "--mbps")
-            .map(str::parse::<u32>)
-            .transpose()?
-            .unwrap_or(40)
-            * 1_000_000,
-        max_width: opt(&args, "--max-width")
-            .map(str::parse)
-            .transpose()?
-            .unwrap_or(3840),
-    };
-    // Check Screen Recording permission up front, with a clear message.
-    let content = capture::shareable_content()?;
-    let main_id = objc2_core_graphics::CGMainDisplayID();
-    capture::find_display(&content, main_id)?;
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(serve(s))
-}
-
-async fn serve(s: Settings) -> Result<()> {
-    let ep = net::server(SocketAddr::from(([0, 0, 0, 0], s.port)))?;
-    info!(
-        "listening on UDP port {} (QUIC); waiting for the Frame",
-        s.port
-    );
+async fn serve(app: &Arc<App>) -> Result<()> {
+    let port = app.settings().port;
+    let ep = net::server(SocketAddr::from(([0, 0, 0, 0], port)))?;
+    let _mdns = advertise(port)
+        .map_err(|e| warn!("Bonjour advertising failed: {e:#}"))
+        .ok();
+    info!("listening on UDP port {port} (QUIC); waiting for the Frame");
+    app.set_status(|s| s.error = None);
     while let Some(incoming) = ep.accept().await {
         let conn = match incoming.await {
             Ok(c) => c,
@@ -75,101 +65,352 @@ async fn serve(s: Settings) -> Result<()> {
             }
         };
         info!("Frame connected from {}", conn.remote_address());
-        if let Err(e) = session(&s, conn).await {
-            warn!("session ended: {e:#}");
-        } else {
-            info!("session ended");
+        let r = session(app, conn).await;
+        app.set_status(|s| {
+            s.connection = Connection::Waiting;
+            s.displays.clear();
+            s.fps = 0.0;
+            s.mbps = 0.0;
+        });
+        match r {
+            Ok(()) => info!("session ended"),
+            Err(e) => warn!("session ended: {e:#}"),
         }
     }
     Ok(())
 }
 
-async fn session(s: &Settings, conn: quinn::Connection) -> Result<()> {
+/// Bonjour registration through the system's mDNSResponder (DNSServiceRegister in libSystem).
+/// Kept alive for as long as the host listens.
+pub struct Advertisement(*mut std::ffi::c_void);
+unsafe impl Send for Advertisement {}
+
+unsafe extern "C" {
+    fn DNSServiceRegister(
+        sd_ref: *mut *mut std::ffi::c_void,
+        flags: u32,
+        interface_index: u32,
+        name: *const std::ffi::c_char,
+        regtype: *const std::ffi::c_char,
+        domain: *const std::ffi::c_char,
+        host: *const std::ffi::c_char,
+        port_be: u16,
+        txt_len: u16,
+        txt: *const std::ffi::c_void,
+        callback: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+    ) -> i32;
+    fn DNSServiceRefDeallocate(sd_ref: *mut std::ffi::c_void);
+    fn DNSServiceSetDispatchQueue(
+        sd_ref: *mut std::ffi::c_void,
+        queue: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+unsafe extern "C" fn registered(
+    _sd: *mut std::ffi::c_void,
+    _flags: u32,
+    err: i32,
+    name: *const std::ffi::c_char,
+    _regtype: *const std::ffi::c_char,
+    _domain: *const std::ffi::c_char,
+    _ctx: *mut std::ffi::c_void,
+) {
+    let name = if name.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    match err {
+        0 => info!("Bonjour: registered as \"{name}\""),
+        -65570 => warn!(
+            "Bonjour: blocked by macOS. Allow Frame Display under System Settings → Privacy & Security → Local Network"
+        ),
+        e => warn!("Bonjour registration failed ({e})"),
+    }
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        unsafe { DNSServiceRefDeallocate(self.0) };
+    }
+}
+
+fn advertise(port: u16) -> Result<Advertisement> {
+    // TXT record: length-prefixed "key=value" strings.
+    let kv = format!("version={}", proto::PROTOCOL_VERSION);
+    let mut txt = vec![kv.len() as u8];
+    txt.extend_from_slice(kv.as_bytes());
+    let regtype = std::ffi::CString::new(
+        proto::SERVICE_TYPE
+            .trim_end_matches(".local.")
+            .trim_end_matches('.'),
+    )?;
+    let mut sd = std::ptr::null_mut();
+    // name = NULL: use the computer name (and follow renames).
+    let err = unsafe {
+        DNSServiceRegister(
+            &mut sd,
+            0,
+            0,
+            std::ptr::null(),
+            regtype.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            port.to_be(),
+            txt.len() as u16,
+            txt.as_ptr().cast(),
+            registered as *const std::ffi::c_void,
+            std::ptr::null_mut(),
+        )
+    };
+    if err != 0 {
+        bail!("DNSServiceRegister failed ({err})");
+    }
+    // Deliver replies (and keep the registration alive) on a private serial queue.
+    let queue = dispatch2::DispatchQueue::new("frame-display.bonjour", None);
+    let err = unsafe {
+        DNSServiceSetDispatchQueue(sd, (&*queue as *const dispatch2::DispatchQueue).cast())
+    };
+    std::mem::forget(queue);
+    if err != 0 {
+        warn!("DNSServiceSetDispatchQueue failed ({err})");
+    }
+    info!(
+        "advertising \"{}\" via Bonjour ({})",
+        computer_name(),
+        proto::SERVICE_TYPE
+    );
+    Ok(Advertisement(sd))
+}
+
+/// A display being streamed.
+struct Stream {
+    info: DisplayInfo,
+    cg_id: u32,
+    encoder: Arc<Encoder>,
+    _capture: Capture,
+}
+
+/// Virtual displays must be created and destroyed on the main thread.
+struct MainThreadDisplays(Option<Vec<VirtualDisplay>>);
+
+impl Drop for MainThreadDisplays {
+    fn drop(&mut self) {
+        if let Some(v) = self.0.take() {
+            DispatchQueue::main().exec_async(move || drop(v));
+        }
+    }
+}
+
+fn create_virtual_displays(s: &Settings) -> Result<MainThreadDisplays> {
+    let (count, res, fps) = (s.virtual_displays.min(4), s.resolution, s.fps);
+    let made: Arc<Mutex<Option<Result<Vec<VirtualDisplay>>>>> = Arc::default();
+    let out = made.clone();
+    DispatchQueue::main().exec_sync(move || {
+        let r = (0..count)
+            .map(|i| {
+                VirtualDisplay::create(
+                    &format!("Frame Display {}", i + 1),
+                    res.width,
+                    res.height,
+                    fps as f64,
+                    res.hidpi,
+                    0x1000 + i,
+                )
+            })
+            .collect();
+        *out.lock().unwrap() = Some(r);
+    });
+    let r = made
+        .lock()
+        .unwrap()
+        .take()
+        .context("virtual display creation did not run")?;
+    Ok(MainThreadDisplays(Some(r?)))
+}
+
+async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
+    let s = app.settings();
     let (mut tx, mut rx) = conn.accept_bi().await.context("control stream")?;
     let hello: ClientMsg = net::recv_msg(&mut rx).await?;
+    let device = match &hello {
+        ClientMsg::Hello { device_name, .. } => device_name.clone(),
+        _ => bail!("expected Hello, got {hello:?}"),
+    };
     info!("client: {hello:?}");
-    let host_name = std::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "Mac".into());
     net::send_msg(
         &mut tx,
         &HostMsg::Welcome {
             version: proto::PROTOCOL_VERSION,
-            host_name,
+            host_name: computer_name(),
         },
     )
     .await?;
+    app.set_status(|st| {
+        st.connection = Connection::Connected {
+            device: device.clone(),
+            address: conn.remote_address().ip().to_string(),
+        }
+    });
 
-    // Main display, scaled down to max_width if needed (even dimensions for 4:2:0).
-    let main_id = objc2_core_graphics::CGMainDisplayID();
-    let (pw, ph) = capture::display_pixels(main_id)?;
-    let scale = (s.max_width as f64 / pw as f64).min(1.0);
-    let (w, h) = (
-        ((pw as f64 * scale) as u32) & !1,
-        ((ph as f64 * scale) as u32) & !1,
-    );
-    let info = DisplayInfo {
-        id: 0,
-        name: "Main display".into(),
-        kind: DisplayKind::Mirror,
-        width: w,
-        height: h,
-        scale: 2.0,
-        refresh_hz: s.fps,
-        codec: proto::Codec::Hevc,
+    // Which displays to stream: main (mirror) and the virtual ones.
+    let virtuals = create_virtual_displays(&s)?;
+    // (display id, name, kind, pixel size, scale)
+    #[allow(clippy::type_complexity)]
+    let mut targets: Vec<(u32, String, DisplayKind, (u32, u32), f32)> = Vec::new();
+    if s.mirror_main {
+        let id = objc2_core_graphics::CGMainDisplayID();
+        let px = capture::display_pixels(id)?;
+        targets.push((id, "Mac display".into(), DisplayKind::Mirror, px, 2.0));
+    }
+    for v in virtuals.0.as_deref().unwrap_or_default() {
+        targets.push((
+            v.display_id,
+            v.name.clone(),
+            DisplayKind::Virtual,
+            v.pixel_size(),
+            if v.hidpi { 2.0 } else { 1.0 },
+        ));
+    }
+    if targets.is_empty() {
+        bail!("nothing to stream: enable the Mac display or add a virtual display");
+    }
+
+    // New virtual displays take a moment to show up in ScreenCaptureKit.
+    let content = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let c = capture::shareable_content()?;
+            if targets
+                .iter()
+                .all(|t| capture::find_display(&c, t.0).is_ok())
+                || Instant::now() > deadline
+            {
+                break c;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     };
-    net::send_msg(&mut tx, &HostMsg::Displays(vec![info])).await?;
 
     let (frames_tx, mut frames_rx) = tokio::sync::mpsc::unbounded_channel::<EncodedFrame>();
-    let encoder = Arc::new(Encoder::new(w, h, s.fps, s.bitrate, frames_tx)?);
-    let content = capture::shareable_content()?;
-    let display = capture::find_display(&content, main_id)?;
-    let _capture = Capture::start(&display, w, h, s.fps, encoder.clone())?;
+    let mut streams = Vec::new();
+    for (i, (cg_id, name, kind, (pw, ph), scale)) in targets.into_iter().enumerate() {
+        // Cap the stream at 4K wide; keep 4:2:0-friendly even sizes.
+        let f = (3840.0 / pw as f64).min(1.0);
+        let (w, h) = (((pw as f64 * f) as u32) & !1, ((ph as f64 * f) as u32) & !1);
+        let display = capture::find_display(&content, cg_id)?;
+        let encoder = Arc::new(Encoder::new(
+            i as u32,
+            w,
+            h,
+            s.fps,
+            s.bitrate_mbps * 1_000_000,
+            frames_tx.clone(),
+        )?);
+        let cap = Capture::start(&display, w, h, s.fps, encoder.clone())?;
+        let info = DisplayInfo {
+            id: i as u32,
+            name,
+            kind,
+            width: w,
+            height: h,
+            scale,
+            refresh_hz: s.fps,
+            codec: proto::Codec::Hevc,
+        };
+        streams.push(Stream {
+            info,
+            cg_id,
+            encoder,
+            _capture: cap,
+        });
+    }
+    drop(frames_tx);
+    let infos: Vec<DisplayInfo> = streams.iter().map(|s| s.info.clone()).collect();
+    app.set_status(|st| {
+        st.displays = infos
+            .iter()
+            .map(|d| format!("{} — {} × {}", d.name, d.width, d.height))
+            .collect()
+    });
+    net::send_msg(&mut tx, &HostMsg::Displays(infos)).await?;
 
     let payload = net::video_payload(&conn);
     let sender = {
         let conn = conn.clone();
+        let app = app.clone();
         tokio::spawn(async move {
+            let mut frame_no: HashMap<u32, u32> = HashMap::new();
             let (mut n, mut bytes, mut t) = (0u32, 0usize, Instant::now());
-            let mut frame_no = 0u32;
             while let Some(f) = frames_rx.recv().await {
-                frame_no = frame_no.wrapping_add(1);
+                let no = frame_no.entry(f.display).or_default();
+                *no = no.wrapping_add(1);
                 bytes += f.data.len();
                 n += 1;
-                for d in proto::chunk_frame(0, frame_no, f.keyframe, f.capture_us, &f.data, payload)
+                for d in
+                    proto::chunk_frame(f.display, *no, f.keyframe, f.capture_us, &f.data, payload)
                 {
                     if conn.send_datagram(d.into()).is_err() {
                         return;
                     }
                 }
-                if t.elapsed() >= Duration::from_secs(5) {
-                    let secs = t.elapsed().as_secs_f64();
-                    info!(
-                        "stream: {:.1} fps, {:.1} Mbit/s",
-                        n as f64 / secs,
-                        bytes as f64 * 8.0 / secs / 1e6
-                    );
+                if t.elapsed() >= Duration::from_secs(2) {
+                    let secs = t.elapsed().as_secs_f32();
+                    let (fps, mbps) = (n as f32 / secs, bytes as f32 * 8.0 / secs / 1e6);
+                    app.set_status(|s| {
+                        s.fps = fps;
+                        s.mbps = mbps;
+                    });
                     (n, bytes, t) = (0, 0, Instant::now());
                 }
             }
         })
     };
 
-    loop {
+    let trusted = input::accessibility_trusted(false);
+    if !trusted {
+        warn!("no Accessibility permission: clicks from the headset are ignored");
+    }
+    let mut injector = Injector::default();
+    let mut pointer: HashMap<u32, (f32, f32)> = HashMap::new();
+    let cg = |d: u32| streams.get(d as usize).map(|s| s.cg_id);
+    let result = loop {
         tokio::select! {
-            msg = net::recv_msg::<ClientMsg>(&mut rx) => match msg? {
-                ClientMsg::RequestKeyframe { .. } => encoder.request_keyframe(),
-                ClientMsg::Ping { t_us } => net::send_msg(&mut tx, &HostMsg::Pong { t_us }).await?,
-                ClientMsg::Quality { bitrate_kbps, .. } => encoder.set_bitrate(bitrate_kbps * 1000),
-                other => info!("client: {other:?} (not handled yet)"),
-            },
-            e = conn.closed() => {
-                sender.abort();
-                return Err(e.into());
+            msg = net::recv_msg::<ClientMsg>(&mut rx) => {
+                let msg = match msg { Ok(m) => m, Err(e) => break Err(e) };
+                match msg {
+                    ClientMsg::RequestKeyframe { display } => {
+                        if let Some(s) = streams.get(display as usize) { s.encoder.request_keyframe() }
+                    }
+                    ClientMsg::Ping { t_us } => { let _ = net::send_msg(&mut tx, &HostMsg::Pong { t_us }).await; }
+                    ClientMsg::Quality { display, bitrate_kbps, .. } => {
+                        if let Some(s) = streams.get(display as usize) { s.encoder.set_bitrate(bitrate_kbps * 1000) }
+                    }
+                    ClientMsg::PointerMove { display, x, y } => if let Some(id) = cg(display) {
+                        pointer.insert(display, (x, y));
+                        injector.move_to(id, x, y);
+                    },
+                    ClientMsg::PointerButton { display, button, down } => if let Some(id) = cg(display) {
+                        let (x, y) = pointer.get(&display).copied().unwrap_or((0.5, 0.5));
+                        injector.button(id, button, down, x, y);
+                    },
+                    ClientMsg::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
+                    other => info!("client: {other:?} (not handled yet)"),
+                }
+            }
+            e = conn.closed() => break Err(e.into()),
+            _ = app.reconfigure.notified() => {
+                info!("settings changed: restarting the session");
+                conn.close(CLOSE_RECONFIGURE.into(), b"reconfigure");
+                break Ok(());
             }
         }
-    }
+    };
+    sender.abort();
+    drop(streams); // stop captures before removing the virtual displays
+    drop(virtuals);
+    result
 }

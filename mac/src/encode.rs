@@ -28,12 +28,14 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
 pub struct EncodedFrame {
+    pub display: u32,
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub capture_us: u64,
 }
 
 struct Ctx {
+    display: u32,
     out: UnboundedSender<EncodedFrame>,
 }
 
@@ -55,12 +57,13 @@ fn dict(pairs: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFT
 fn set(session: &VTCompressionSession, key: &CFString, value: &CFType) {
     let st = unsafe { VTSessionSetProperty(session, key, Some(value)) };
     if st != 0 {
-        warn!("encoder: setting {key} failed ({st})");
+        tracing::debug!("encoder: setting {key} not supported ({st})");
     }
 }
 
 impl Encoder {
     pub fn new(
+        display: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -71,7 +74,7 @@ impl Encoder {
             unsafe { kVTVideoEncoderSpecification_EnableLowLatencyRateControl },
             CFBoolean::new(true).as_ref(),
         )]);
-        let ctx = Box::into_raw(Box::new(Ctx { out }));
+        let ctx = Box::into_raw(Box::new(Ctx { display, out }));
         let mut session: *mut VTCompressionSession = std::ptr::null_mut();
         let st = unsafe {
             VTCompressionSession::create(
@@ -209,6 +212,7 @@ unsafe extern "C-unwind" fn output_callback(
     match unsafe { to_annex_b(sample) } {
         Ok((data, keyframe)) => {
             let _ = ctx.out.send(EncodedFrame {
+                display: ctx.display,
                 data,
                 keyframe,
                 capture_us: frame_refcon as u64,
@@ -285,10 +289,8 @@ unsafe fn to_annex_b(sample: &CMSampleBuffer) -> Result<(Vec<u8>, bool)> {
         bail!("copy encoded bytes ({st})");
     }
     let mut out = Vec::with_capacity(len + 256);
-    if keyframe {
-        if let Some(fd) = unsafe { sample.format_description() } {
-            unsafe { parameter_sets(&fd, &mut out)? };
-        }
+    if keyframe && let Some(fd) = unsafe { sample.format_description() } {
+        unsafe { parameter_sets(&fd, &mut out)? };
     }
     let mut i = 0;
     while i + 4 <= avcc.len() {

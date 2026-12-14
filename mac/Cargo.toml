@@ -11,6 +11,8 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 proto.workspace = true
+serde.workspace = true
+serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 net.workspace = true
@@ -25,4 +27,6 @@ objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMBlockBuff
 objc2-core-video = { version = "0.3", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "CVBase"] }
 objc2-video-toolbox = { version = "0.3", features = ["VTCompressionSession", "VTCompressionProperties", "VTErrors", "VTSession", "VTVideoEncoderList", "objc2-core-media", "objc2-core-video"] }
 objc2-screen-capture-kit = { version = "0.3", features = ["SCShareableContent", "SCStream", "SCError", "block2", "objc2-core-media", "dispatch2"] }
-objc2-core-graphics = { version = "0.3", features = ["CGDirectDisplay", "CGDisplayConfiguration"] }
+objc2-core-graphics = { version = "0.3", features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGEvent", "CGEventTypes", "CGRemoteOperation", "CGEventSource"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSWorkspace", "NSRunningApplication", "NSCell", "NSAlert", "NSGraphics"] }
+objc2-service-management = { version = "0.3", features = ["SMAppService"] }

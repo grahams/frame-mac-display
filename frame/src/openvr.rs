@@ -217,6 +217,76 @@ impl Vr {
         overlay_err(call!(self.overlay, ShowOverlay(h)), "ShowOverlay")
     }
 
+    pub fn hide(&self, h: OverlayHandle) {
+        call!(self.overlay, HideOverlay(h));
+    }
+
+    /// Laser-pointer input as mouse events in `w`×`h` units (origin bottom-left), plus smooth
+    /// scrolling from the thumbstick.
+    pub fn enable_mouse(&self, h: OverlayHandle, w: f32, hgt: f32) -> Result<()> {
+        overlay_err(
+            call!(
+                self.overlay,
+                SetOverlayInputMethod(h, VROverlayInputMethod_VROverlayInputMethod_Mouse)
+            ),
+            "SetOverlayInputMethod",
+        )?;
+        let mut scale = HmdVector2_t { v: [w, hgt] };
+        overlay_err(
+            call!(self.overlay, SetOverlayMouseScale(h, &mut scale)),
+            "SetOverlayMouseScale",
+        )?;
+        overlay_err(
+            call!(
+                self.overlay,
+                SetOverlayFlag(
+                    h,
+                    VROverlayFlags_VROverlayFlags_SendVRSmoothScrollEvents,
+                    true
+                )
+            ),
+            "SetOverlayFlag",
+        )
+    }
+
+    /// Upload a static RGBA image. Only for images that rarely change: each call allocates a
+    /// shared-memory block in the compositor (see the module notes).
+    pub fn set_raw_once(&self, h: OverlayHandle, rgba: &mut [u8], w: u32, hgt: u32) -> Result<()> {
+        overlay_err(
+            call!(
+                self.overlay,
+                SetOverlayRaw(h, rgba.as_mut_ptr().cast(), w, hgt, 4)
+            ),
+            "SetOverlayRaw",
+        )
+    }
+
+    pub fn poll_overlay_event(&self, h: OverlayHandle) -> Option<VREvent_t> {
+        let mut ev: VREvent_t = unsafe { std::mem::zeroed() };
+        call!(
+            self.overlay,
+            PollNextOverlayEvent(h, &mut ev, std::mem::size_of::<VREvent_t>() as u32)
+        )
+        .then_some(ev)
+    }
+
+    /// Pose of any tracked device (controller, headset) in standing space.
+    pub fn device_pose(&self, device: u32) -> Option<HmdMatrix34_t> {
+        let mut poses: [TrackedDevicePose_t; k_unMaxTrackedDeviceCount as usize] =
+            unsafe { std::mem::zeroed() };
+        call!(
+            self.system,
+            GetDeviceToAbsoluteTrackingPose(
+                ETrackingUniverseOrigin_ETrackingUniverseOrigin_TrackingUniverseStanding,
+                0.0,
+                poses.as_mut_ptr(),
+                poses.len() as u32
+            )
+        );
+        let p = poses.get(device as usize)?;
+        p.bPoseIsValid.then_some(p.mDeviceToAbsoluteTracking)
+    }
+
     /// Hand a rendered Vulkan image to the compositor. The image must be in
     /// TRANSFER_SRC_OPTIMAL layout and finished rendering.
     pub fn set_texture_vulkan(
