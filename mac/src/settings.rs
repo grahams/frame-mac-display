@@ -112,6 +112,13 @@ pub fn log_path() -> PathBuf {
 
 pub const MAX_VIRTUAL: usize = 6;
 
+/// Stream quality choices: (label, Mbit/s per display).
+pub const QUALITY: [(&str, u32); 3] = [
+    ("Standard (20 Mbit/s)", 20),
+    ("High (40 Mbit/s)", 40),
+    ("Maximum (80 Mbit/s)", 80),
+];
+
 impl Settings {
     pub fn slots(&self) -> Vec<u32> {
         self.slots
@@ -124,6 +131,70 @@ impl Settings {
         v.dedup();
         self.virtual_displays = v.len() as u32;
         self.slots = Some(v);
+    }
+
+    /// The settings as the headset's menu shows them.
+    pub fn for_headset(&self) -> proto::HostSettings {
+        proto::HostSettings {
+            mirror: self.mirror_main,
+            virtual_count: self.slots().len() as u32,
+            max_virtual: MAX_VIRTUAL as u32,
+            resolutions: Resolution::PRESETS.iter().map(Resolution::label).collect(),
+            resolution: Resolution::PRESETS
+                .iter()
+                .position(|r| *r == self.resolution)
+                .unwrap_or(0) as u32,
+            qualities: QUALITY.iter().map(|q| q.0.to_string()).collect(),
+            quality: QUALITY
+                .iter()
+                .position(|q| q.1 == self.bitrate_mbps)
+                .unwrap_or(1) as u32,
+        }
+    }
+
+    /// A change from the headset's menu. True if anything changed.
+    pub fn apply(&mut self, c: &proto::SettingChange) -> bool {
+        use proto::SettingChange as C;
+        let before = self.for_headset();
+        match *c {
+            C::Mirror(on) => self.mirror_main = on,
+            C::VirtualCount(n) => self.set_count(n as usize),
+            C::Resolution(i) => {
+                if let Some(r) = Resolution::PRESETS.get(i as usize) {
+                    self.resolution = *r;
+                }
+            }
+            C::Quality(i) => {
+                if let Some(q) = QUALITY.get(i as usize) {
+                    self.bitrate_mbps = q.1;
+                }
+            }
+        }
+        self.for_headset() != before
+    }
+
+    /// Use exactly these virtual displays (a session picked in the headset). True if anything
+    /// changed.
+    pub fn set_layout(&mut self, slots: &[u32], portrait: &[u32]) -> bool {
+        let mut v: Vec<u32> = slots
+            .iter()
+            .copied()
+            .filter(|&s| s >= 1)
+            .take(MAX_VIRTUAL)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        let mut p: Vec<u32> = portrait.iter().copied().filter(|s| v.contains(s)).collect();
+        p.sort_unstable();
+        p.dedup();
+        let mut now = self.portrait.clone();
+        now.sort_unstable();
+        if self.slots() == v && now == p {
+            return false;
+        }
+        self.set_slots(v);
+        self.portrait = p;
+        true
     }
 
     /// Add the lowest free slot. False if already at the maximum.
@@ -244,6 +315,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headset_setting_changes() {
+        let mut s = Settings::default();
+        let h = s.for_headset();
+        assert_eq!(h.resolutions.len(), Resolution::PRESETS.len());
+        assert!(
+            !s.apply(&proto::SettingChange::Mirror(h.mirror)),
+            "no change"
+        );
+        assert!(s.apply(&proto::SettingChange::Quality(2)));
+        assert_eq!(s.bitrate_mbps, 80);
+        assert!(s.apply(&proto::SettingChange::VirtualCount(4)));
+        assert_eq!(s.slots().len(), 4);
+        assert!(s.apply(&proto::SettingChange::Resolution(1)));
+        assert_eq!(s.for_headset().resolution, 1);
+    }
+
+    #[test]
+    fn session_layout_is_applied_exactly() {
+        let mut s = Settings::default();
+        assert!(s.set_layout(&[3, 1, 3], &[3, 5]));
+        assert_eq!(s.slots(), vec![1, 3]);
+        assert_eq!(s.portrait, vec![3]); // 5 isn't a display in this layout
+        assert!(!s.set_layout(&[1, 3], &[3]), "same layout: nothing to do");
+        assert!(s.set_layout(&[], &[]));
+        assert!(s.slots().is_empty());
+    }
 
     #[test]
     fn slots_stay_stable() {

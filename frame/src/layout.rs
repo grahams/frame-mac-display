@@ -399,6 +399,22 @@ pub fn default_placements(
     out
 }
 
+/// A saved setup, picked from the headset's menu: where each screen goes, and which virtual
+/// displays the Mac should have (None until first connected with it).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub name: String,
+    #[serde(default)]
+    pub screens: HashMap<String, Placement>,
+    #[serde(default)]
+    pub slots: Option<Vec<u32>>,
+    #[serde(default)]
+    pub portrait: Vec<u32>,
+    /// Seconds since 1970, for "most recent first".
+    #[serde(default)]
+    pub last_used: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Layouts {
     /// "Mac name/display name" → placement.
@@ -423,6 +439,27 @@ pub struct Layouts {
     /// arranged the same way around wherever you are when you restore them.
     #[serde(default)]
     pub stash_view: Option<([f32; 3], f32)>,
+    /// Saved sessions; `screens` above is the active one's working copy.
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub active: Option<usize>,
+    /// Where the menu panel was left.
+    #[serde(default)]
+    pub menu: Option<Placement>,
+    /// Holding the trigger at empty space brings the menu (setting).
+    #[serde(default = "yes")]
+    pub summon: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub fn config_dir() -> PathBuf {
@@ -443,6 +480,10 @@ impl Default for Layouts {
             hidden: false,
             stash: None,
             stash_view: None,
+            sessions: Vec::new(),
+            active: None,
+            menu: None,
+            summon: true,
         }
     }
 }
@@ -468,13 +509,85 @@ impl Layouts {
     }
 
     pub fn load() -> Self {
-        std::fs::read(Self::path())
+        let mut l: Self = std::fs::read(Self::path())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        l.migrate();
+        l
     }
 
-    pub fn save(&self) {
+    /// Files from before sessions: the screens become "Session 1".
+    fn migrate(&mut self) {
+        if self.sessions.is_empty() && !self.screens.is_empty() {
+            self.sessions.push(Session {
+                name: "Session 1".into(),
+                screens: self.screens.clone(),
+                last_used: now_secs(),
+                ..Default::default()
+            });
+            self.active = Some(0);
+        }
+        if self.active.is_some_and(|i| i >= self.sessions.len()) {
+            self.active = None;
+        }
+    }
+
+    /// Copy the working screens back into the active session.
+    fn store_active(&mut self) {
+        if let Some(i) = self.active {
+            self.sessions[i].screens = self.screens.clone();
+        }
+    }
+
+    /// Switch to session `i` (saving the current one first).
+    pub fn activate(&mut self, i: usize) {
+        self.store_active();
+        self.active = Some(i);
+        self.screens = self.sessions[i].screens.clone();
+        self.sessions[i].last_used = now_secs();
+    }
+
+    /// A new, empty session ("Session N"), made active. Returns its index.
+    pub fn new_session(&mut self) -> usize {
+        let n = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.name.strip_prefix("Session ")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.sessions.push(Session {
+            name: format!("Session {n}"),
+            ..Default::default()
+        });
+        let i = self.sessions.len() - 1;
+        self.activate(i);
+        i
+    }
+
+    pub fn delete_session(&mut self, i: usize) {
+        self.store_active();
+        self.sessions.remove(i);
+        self.active = match self.active {
+            Some(a) if a == i => {
+                self.screens.clear();
+                None
+            }
+            Some(a) if a > i => Some(a - 1),
+            a => a,
+        };
+    }
+
+    /// Sessions, most recently used first (indices into `sessions`).
+    pub fn recent(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.sessions.len()).collect();
+        v.sort_by_key(|&i| std::cmp::Reverse(self.sessions[i].last_used));
+        v
+    }
+
+    pub fn save(&mut self) {
+        self.store_active();
         let _ = std::fs::create_dir_all(config_dir());
         if let Ok(b) = serde_json::to_vec_pretty(self) {
             let tmp = Self::path().with_extension("tmp");
@@ -546,6 +659,34 @@ mod tests {
             from,
             ([0.1, 1.4, 0.1], std::f32::consts::PI + 0.1)
         ));
+    }
+
+    #[test]
+    fn sessions_keep_their_own_screens() {
+        let mut l = Layouts::default();
+        l.screens
+            .insert("Mac/A".into(), Placement::new([0.0, 1.0, -1.0], 1.0));
+        l.migrate();
+        assert_eq!(l.sessions.len(), 1);
+        assert_eq!(l.active, Some(0));
+        let b = l.new_session();
+        assert_eq!(l.sessions[b].name, "Session 2");
+        assert!(l.screens.is_empty(), "a new session starts empty");
+        l.screens
+            .insert("Mac/B".into(), Placement::new([1.0, 1.0, -1.0], 1.0));
+        l.activate(0);
+        assert!(l.screens.contains_key("Mac/A") && !l.screens.contains_key("Mac/B"));
+        l.activate(b);
+        assert!(
+            l.screens.contains_key("Mac/B"),
+            "switching back keeps its screens"
+        );
+        l.delete_session(0);
+        assert_eq!(l.active, Some(0));
+        assert_eq!(l.sessions[0].name, "Session 2");
+        l.delete_session(0);
+        assert_eq!(l.active, None);
+        assert!(l.screens.is_empty());
     }
 
     #[test]

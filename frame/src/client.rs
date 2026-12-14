@@ -20,6 +20,8 @@ use anyhow::{Context, Result, bail};
 use proto::{ClientMsg, DisplayInfo, HostMsg, MouseButton};
 use tracing::{info, warn};
 
+use crate::menu::{Conn, Hit, Menu, MenuEvent, View};
+
 use crate::codec::{self, Codec, Decoder};
 use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
@@ -52,6 +54,8 @@ const BAR_FADE: Duration = Duration::from_millis(250);
 const BAR_LINGER: Duration = Duration::from_millis(1200);
 /// How visible a faded bar stays: almost nothing (it still catches the laser).
 const BAR_FADED: f32 = 0.03;
+/// Hold the trigger this long, pointing at empty space, to bring the menu to you.
+const SUMMON_HOLD: Duration = Duration::from_millis(600);
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
@@ -60,6 +64,20 @@ enum NetEvent {
     Displays(Vec<DisplayInfo>),
     Frame(proto::Frame),
     Disconnected(String),
+    /// Computers found on the network (name, address), sorted by name.
+    Hosts(Vec<(String, SocketAddr)>),
+    /// Connecting failed; trying again (the reason).
+    Failed(String),
+    /// The Mac's settings (for the menu's settings page).
+    HostSettings(proto::HostSettings),
+}
+
+/// From the menu to the network thread.
+enum NetCmd {
+    /// Connect (or switch) to this computer, and keep reconnecting to it.
+    Connect(SocketAddr, String),
+    /// Close the connection and wait for the next Connect.
+    Disconnect,
 }
 
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -81,9 +99,16 @@ pub fn run(args: &[String]) -> Result<()> {
         .unwrap_or(1.1);
     let seconds: Option<f64> = opt(args, "--seconds").map(str::parse).transpose()?;
     let snapshot = opt(args, "--snapshot").map(str::to_owned);
+    // An address on the command line connects straight away (tests); otherwise the menu does.
+    let direct = target.map(|t| resolve(&t)).transpose()?;
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<NetEvent>(8);
     let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<NetCmd>();
+    let browse_tx = ev_tx.clone();
+    std::thread::Builder::new()
+        .name("browse".into())
+        .spawn(move || browse(browse_tx))?;
     let net_thread = std::thread::Builder::new()
         .name("net".into())
         .spawn(move || {
@@ -92,9 +117,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(network_loop(target, ev_tx, ctl_rx));
+            rt.block_on(network_loop(ev_tx, ctl_rx, cmd_rx));
         })?;
-    let r = show(ev_rx, ctl_tx, width_m, dist, seconds, snapshot);
+    let r = show(
+        ev_rx, ctl_tx, cmd_tx, direct, width_m, dist, seconds, snapshot,
+    );
     let _ = net_thread.join();
     r
 }
@@ -102,89 +129,181 @@ pub fn run(args: &[String]) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Network
 
-/// Find the Mac: an explicit address, else Bonjour (preferring the last Mac used).
-async fn resolve(target: &Option<String>) -> Result<SocketAddr> {
-    if let Some(t) = target {
-        let with_port = if t.contains(':') {
-            t.clone()
-        } else {
-            format!("{t}:{}", proto::DEFAULT_PORT)
-        };
-        return with_port
-            .to_socket_addrs()?
-            .next()
-            .context("could not resolve host");
-    }
-    let last = Layouts::load().last_host;
-    tokio::task::spawn_blocking(move || discover(last.as_deref(), Duration::from_secs(4))).await?
+/// An address given on the command line ("host" or "host:port").
+fn resolve(t: &str) -> Result<SocketAddr> {
+    let with_port = if t.contains(':') {
+        t.to_string()
+    } else {
+        format!("{t}:{}", proto::DEFAULT_PORT)
+    };
+    with_port
+        .to_socket_addrs()?
+        .next()
+        .context("could not resolve host")
 }
 
-fn discover(prefer: Option<&str>, wait: Duration) -> Result<SocketAddr> {
-    let mdns = mdns_sd::ServiceDaemon::new()?;
-    let rx = mdns.browse(proto::SERVICE_TYPE)?;
-    let deadline = Instant::now() + wait;
-    let mut found: Vec<(String, SocketAddr)> = Vec::new();
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let Ok(ev) = rx.recv_timeout(left) else { break };
-        if let mdns_sd::ServiceEvent::ServiceResolved(info) = ev {
-            let name = info
-                .get_fullname()
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            if let Some(ip) = info.get_addresses_v4().into_iter().next() {
-                let addr = SocketAddr::from((*ip, info.get_port()));
-                info!("found \"{name}\" at {addr}");
-                if prefer.is_none_or(|p| p == name) {
-                    let _ = mdns.shutdown();
-                    return Ok(addr);
+/// Keep the menu's list of computers up to date (Bonjour), for as long as the app runs.
+fn browse(events: SyncSender<NetEvent>) {
+    let Ok(mdns) = mdns_sd::ServiceDaemon::new() else {
+        warn!("network discovery unavailable");
+        return;
+    };
+    let Ok(rx) = mdns.browse(proto::SERVICE_TYPE) else {
+        return;
+    };
+    let mut hosts: std::collections::BTreeMap<String, SocketAddr> = Default::default();
+    let short = |full: &str| full.split('.').next().unwrap_or("").replace("\\032", " ");
+    while let Ok(ev) = rx.recv() {
+        let changed = match ev {
+            mdns_sd::ServiceEvent::ServiceResolved(info) => {
+                let name = short(info.get_fullname());
+                match info.get_addresses_v4().into_iter().next() {
+                    Some(ip) => {
+                        let addr = SocketAddr::from((*ip, info.get_port()));
+                        hosts.insert(name, addr) != Some(addr)
+                    }
+                    None => false,
                 }
-                found.push((name, addr));
+            }
+            mdns_sd::ServiceEvent::ServiceRemoved(_, full) => hosts.remove(&short(&full)).is_some(),
+            _ => false,
+        };
+        if changed {
+            info!(
+                "computers on the network: {:?}",
+                hosts.keys().collect::<Vec<_>>()
+            );
+            if events
+                .send(NetEvent::Hosts(
+                    hosts.iter().map(|(n, a)| (n.clone(), *a)).collect(),
+                ))
+                .is_err()
+            {
+                break;
             }
         }
     }
     let _ = mdns.shutdown();
-    found
-        .into_iter()
-        .next()
-        .map(|f| f.1)
-        .context("no Mac found: is Frame Display running on it, on the same network?")
 }
 
+/// Connect when the menu says so, and keep that connection up (reconnecting after a drop or a
+/// session restart on the Mac) until it says otherwise.
 async fn network_loop(
-    target: Option<String>,
     events: SyncSender<NetEvent>,
     mut ctl: tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+    mut cmds: tokio::sync::mpsc::UnboundedReceiver<NetCmd>,
 ) {
+    let mut target: Option<(SocketAddr, String)> = None;
     let mut backoff = Duration::from_millis(500);
     loop {
-        let r = async {
-            let addr = resolve(&target).await?;
-            session(addr, &events, &mut ctl).await
-        }
-        .await;
+        let Some((addr, name)) = target.clone() else {
+            // idle: wait for Connect (messages for a Mac that isn't there are dropped)
+            tokio::select! {
+                c = cmds.recv() => match c {
+                    Some(NetCmd::Connect(a, n)) => { target = Some((a, n)); backoff = Duration::from_millis(500); }
+                    Some(NetCmd::Disconnect) => {}
+                    None => return,
+                },
+                m = ctl.recv() => if m.is_none() { return },
+            }
+            continue;
+        };
+        let r = tokio::select! {
+            r = session(addr, &events, &mut ctl) => Some(r),
+            c = cmds.recv() => {
+                match c {
+                    Some(NetCmd::Connect(a, n)) => target = Some((a, n)),
+                    Some(NetCmd::Disconnect) => target = None,
+                    None => return,
+                }
+                backoff = Duration::from_millis(300);
+                None
+            }
+        };
         match r {
-            Ok(Stop::Quit) => return,
-            Ok(Stop::Reconnect) => backoff = Duration::from_millis(300),
-            Err(e) => {
-                warn!("{e:#}");
+            Some(Ok(Stop::Quit)) => return,
+            Some(Ok(Stop::Reconnect)) | None => backoff = Duration::from_millis(300),
+            Some(Err(e)) => {
+                warn!("{name}: {e:#}");
+                if events.send(NetEvent::Failed(short_reason(&e))).is_err() {
+                    return;
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(5));
             }
         }
         if events
-            .send(NetEvent::Disconnected("reconnecting".into()))
+            .send(NetEvent::Disconnected(
+                if target.is_some() {
+                    "reconnecting"
+                } else {
+                    "disconnected"
+                }
+                .into(),
+            ))
             .is_err()
         {
             return;
         }
-        // Quit promptly if the display side has finished meanwhile.
-        if tokio::time::timeout(backoff, ctl.recv())
-            .await
-            .is_ok_and(|m| m.is_none())
-        {
-            return;
+        if target.is_none() {
+            continue;
         }
+        // Wait before trying again, unless the menu says something meanwhile.
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            c = cmds.recv() => match c {
+                Some(NetCmd::Connect(a, n)) => target = Some((a, n)),
+                Some(NetCmd::Disconnect) => target = None,
+                None => return,
+            },
+        }
+    }
+}
+
+/// Whether the app starts with SteamVR (its user service is enabled). None if unknown.
+fn autostart_enabled() -> Option<bool> {
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "is-enabled", "frame-display.service"])
+        .output()
+        .ok()?;
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn set_autostart(on: bool) {
+    let verb = if on { "enable" } else { "disable" };
+    match std::process::Command::new("systemctl")
+        .args(["--user", verb, "frame-display.service"])
+        .status()
+    {
+        Ok(st) if st.success() => info!("start with SteamVR: {}", if on { "on" } else { "off" }),
+        r => warn!("systemctl --user {verb} frame-display: {r:?}"),
+    }
+}
+
+/// When a session was last used, for the menu ("today", "yesterday", "3 days ago").
+fn when(now: u64, then: u64) -> String {
+    if then == 0 {
+        return "new".into();
+    }
+    match now.saturating_sub(then) / 86_400 {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        d => format!("{d} days ago"),
+    }
+}
+
+/// A failure, in a few words for the menu.
+fn short_reason(e: &anyhow::Error) -> String {
+    let s = format!("{e:#}");
+    if s.contains("timed out") || s.contains("TimedOut") {
+        "no answer (is Frame Display open on it?)".into()
+    } else if s.contains("protocol") {
+        "update both apps to the same release".into()
+    } else {
+        s.chars().take(60).collect()
     }
 }
 
@@ -230,6 +349,9 @@ async fn session(
                     if events.send(NetEvent::Displays(d)).is_err() { return Ok(Stop::Quit) }
                 }
                 Ok(HostMsg::Error(e)) => bail!("Mac: {e}"),
+                Ok(HostMsg::Settings(h)) => {
+                    if events.send(NetEvent::HostSettings(h)).is_err() { return Ok(Stop::Quit) }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     if let Some(quinn::ConnectionError::ApplicationClosed(c)) = conn.close_reason() {
@@ -1397,9 +1519,12 @@ fn send_arrangement(
     let _ = ctl.send(ClientMsg::Arrangement(rects));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show(
     events: Receiver<NetEvent>,
     ctl: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    cmds: tokio::sync::mpsc::UnboundedSender<NetCmd>,
+    direct: Option<SocketAddr>,
     width_m: f32,
     dist: f32,
     seconds: Option<f64>,
@@ -1447,6 +1572,41 @@ fn show(
         place_stash(&vr, stash, stash_pos);
         vr.show(stash)?;
     }
+    // The menu: computers on the network, sessions, connect / disconnect.
+    let mut menu = Menu::new(
+        &vr,
+        layouts
+            .menu
+            .unwrap_or_else(|| Menu::default_place(vr.hmd_pose().as_ref())),
+    )?;
+    let mut hosts: Vec<(String, SocketAddr)> = Vec::new();
+    let mut sel_host: Option<String> = layouts.last_host.clone();
+    let mut sel_session: Option<usize> =
+        layouts.active.or_else(|| layouts.recent().first().copied());
+    let mut conn = Conn::Idle;
+    let mut collapsed = false;
+    let mut armed_delete: Option<(usize, Instant)> = None;
+    // The session's displays, asked of the Mac on connecting: until they arrive, what the Mac
+    // sends isn't recorded as the session's.
+    let mut pending_layout: Option<(Vec<u32>, Vec<u32>, Instant)> = None;
+    let mut settings_page = false;
+    let mut mac_settings: Option<proto::HostSettings> = None;
+    let mut autostart = autostart_enabled();
+    layouts.save(); // older files: written in the sessions format now
+    // Trigger holds per hand (left, right): since when, and whether it began on empty space.
+    let mut summon: [Option<(Instant, bool)>; 2] = [None, None];
+    if let Some(a) = direct {
+        let i = match sel_session {
+            Some(i) => {
+                layouts.activate(i);
+                i
+            }
+            None => layouts.new_session(),
+        };
+        sel_session = Some(i);
+        let _ = cmds.send(NetCmd::Connect(a, a.ip().to_string()));
+        conn = Conn::Connecting(a.ip().to_string());
+    }
     let start = Instant::now();
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
@@ -1469,11 +1629,68 @@ fn show(
             for ev in batch {
                 match ev {
                     NetEvent::Connected(h) => {
+                        if !matches!(conn, Conn::Connected(_)) {
+                            collapsed = true; // out of the way once connected
+                        }
                         host = h;
+                        conn = Conn::Connected(host.clone());
+                        sel_host = Some(host.clone());
                         layouts.last_host = Some(host.clone());
                         layouts.save();
+                        // the session's own displays (the Mac only restarts if they differ)
+                        if let Some((slots, portrait, _)) = &pending_layout {
+                            let _ = ctl.send(ClientMsg::SetDisplays {
+                                slots: slots.clone(),
+                                portrait: portrait.clone(),
+                            });
+                        }
+                    }
+                    NetEvent::Hosts(list) => {
+                        hosts = list;
+                    }
+                    NetEvent::HostSettings(h) => {
+                        mac_settings = Some(h);
+                    }
+                    NetEvent::Failed(why) => {
+                        let h = match &conn {
+                            Conn::Connecting(h) | Conn::Connected(h) | Conn::Retrying(h, _) => {
+                                h.clone()
+                            }
+                            Conn::Idle => continue,
+                        };
+                        conn = Conn::Retrying(h, why);
                     }
                     NetEvent::Displays(list) => {
+                        // Remember which virtual displays this session uses.
+                        let mut slots: Vec<u32> = list
+                            .iter()
+                            .filter(|d| d.kind == proto::DisplayKind::Virtual)
+                            .filter_map(display_number)
+                            .collect();
+                        let mut portrait: Vec<u32> = list
+                            .iter()
+                            .filter(|d| d.kind == proto::DisplayKind::Virtual && d.height > d.width)
+                            .filter_map(display_number)
+                            .collect();
+                        slots.sort_unstable();
+                        portrait.sort_unstable();
+                        let settled = match &pending_layout {
+                            Some((ps, pp, t)) if t.elapsed() < Duration::from_secs(20) => {
+                                let (mut ps, mut pp) = (ps.clone(), pp.clone());
+                                ps.sort_unstable();
+                                pp.sort_unstable();
+                                ps == slots && pp == portrait
+                            }
+                            _ => true,
+                        };
+                        if settled {
+                            pending_layout = None;
+                            if let Some(i) = layouts.active {
+                                layouts.sessions[i].slots = Some(slots);
+                                layouts.sessions[i].portrait = portrait;
+                                dirty_since.get_or_insert(Instant::now());
+                            }
+                        }
                         for s in screens.drain(..) {
                             s.destroy(&vr, &gpu);
                         }
@@ -1532,6 +1749,13 @@ fn show(
                         }
                     }
                     NetEvent::Disconnected(why) => {
+                        if let Conn::Connected(h) = &conn {
+                            conn = Conn::Connecting(h.clone());
+                        }
+                        if why == "disconnected" {
+                            conn = Conn::Idle;
+                            mac_settings = None;
+                        }
                         if !screens.is_empty() {
                             info!("disconnected ({why}); screens hidden until the Mac is back");
                         }
@@ -1746,6 +1970,242 @@ fn show(
                     }
                 }
             }
+            // The menu panel.
+            let mut want_connect = false;
+            for ev in menu.handle(&vr) {
+                match ev {
+                    MenuEvent::Moved => {
+                        layouts.menu = Some(menu.place);
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Fold => collapsed = !collapsed,
+                    MenuEvent::Tap(Hit::Header) => {}
+                    MenuEvent::Tap(Hit::Settings) => settings_page = true,
+                    MenuEvent::Tap(Hit::Back) => settings_page = false,
+                    MenuEvent::Tap(
+                        h @ (Hit::Mirror
+                        | Hit::VirtualMinus
+                        | Hit::VirtualPlus
+                        | Hit::Resolution
+                        | Hit::Quality),
+                    ) => {
+                        // the Mac's settings: it restarts the stream with them, and the menu
+                        // shows the change straight away
+                        if let Some(m) = &mut mac_settings {
+                            let change = match h {
+                                Hit::Mirror => {
+                                    m.mirror = !m.mirror;
+                                    proto::SettingChange::Mirror(m.mirror)
+                                }
+                                Hit::VirtualMinus => {
+                                    m.virtual_count = m.virtual_count.saturating_sub(1);
+                                    proto::SettingChange::VirtualCount(m.virtual_count)
+                                }
+                                Hit::VirtualPlus => {
+                                    m.virtual_count = (m.virtual_count + 1).min(m.max_virtual);
+                                    proto::SettingChange::VirtualCount(m.virtual_count)
+                                }
+                                Hit::Resolution => {
+                                    m.resolution =
+                                        (m.resolution + 1) % m.resolutions.len().max(1) as u32;
+                                    proto::SettingChange::Resolution(m.resolution)
+                                }
+                                _ => {
+                                    m.quality = (m.quality + 1) % m.qualities.len().max(1) as u32;
+                                    proto::SettingChange::Quality(m.quality)
+                                }
+                            };
+                            info!("Mac setting: {change:?}");
+                            let _ = ctl.send(ClientMsg::ChangeSetting(change));
+                        }
+                    }
+                    MenuEvent::Tap(Hit::Bars) => {
+                        layouts.bars_pinned = !layouts.bars_pinned;
+                        for s in screens.iter_mut() {
+                            s.pinned = layouts.bars_pinned;
+                            s.upload_bar_if(&vr, true);
+                        }
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::Summon) => {
+                        layouts.summon = !layouts.summon;
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::Autostart) => {
+                        let on = !autostart.unwrap_or(true);
+                        set_autostart(on);
+                        autostart = autostart_enabled();
+                    }
+                    MenuEvent::Tap(Hit::Host(h)) => {
+                        let switch = conn != Conn::Idle && sel_host.as_deref() != Some(&h);
+                        sel_host = Some(h);
+                        want_connect |= switch;
+                    }
+                    MenuEvent::Tap(Hit::Session(i)) => {
+                        sel_session = Some(i);
+                        want_connect |= conn != Conn::Idle && layouts.active != Some(i);
+                    }
+                    MenuEvent::Tap(Hit::NewSession) => {
+                        sel_session = None;
+                        want_connect |= conn != Conn::Idle;
+                    }
+                    MenuEvent::Tap(Hit::Delete(i)) => {
+                        if armed_delete.is_some_and(|(a, t)| a == i && t.elapsed() < REMOVE_CONFIRM)
+                        {
+                            info!("session {:?} deleted", layouts.sessions[i].name);
+                            layouts.delete_session(i);
+                            sel_session = match sel_session {
+                                Some(s) if s == i => None,
+                                Some(s) if s > i => Some(s - 1),
+                                s => s,
+                            };
+                            armed_delete = None;
+                            dirty_since.get_or_insert(Instant::now());
+                        } else {
+                            armed_delete = Some((i, Instant::now()));
+                        }
+                    }
+                    MenuEvent::Tap(Hit::Recenter) => {
+                        // lost screens: all of them back in a row in front of you
+                        if hidden {
+                            hidden = false;
+                            layouts.hidden = false;
+                            ghost = None;
+                            vr.hide(stash);
+                            for s in screens.iter_mut() {
+                                s.set_hidden(&vr, false);
+                            }
+                        }
+                        arrange = true;
+                        info!("screens brought to you");
+                    }
+                    MenuEvent::Tap(Hit::Main) => {
+                        if conn == Conn::Idle {
+                            want_connect = true;
+                        } else {
+                            info!("disconnecting (menu)");
+                            let _ = cmds.send(NetCmd::Disconnect);
+                            conn = Conn::Idle;
+                            mac_settings = None;
+                            pending_layout = None;
+                            for s in screens.drain(..) {
+                                s.destroy(&vr, &gpu);
+                            }
+                            if hidden {
+                                hidden = false;
+                                layouts.hidden = false;
+                                vr.hide(stash);
+                            }
+                            layouts.save();
+                        }
+                    }
+                }
+            }
+            if want_connect {
+                let pick = hosts
+                    .iter()
+                    .find(|(n, _)| sel_host.as_deref() == Some(n))
+                    .or(hosts.first())
+                    .cloned();
+                if let Some((name, addr)) = pick {
+                    let i = match sel_session {
+                        Some(i) => {
+                            layouts.activate(i);
+                            i
+                        }
+                        None => layouts.new_session(),
+                    };
+                    sel_session = Some(i);
+                    sel_host = Some(name.clone());
+                    let sess = &layouts.sessions[i];
+                    pending_layout = sess
+                        .slots
+                        .clone()
+                        .map(|sl| (sl, sess.portrait.clone(), Instant::now()));
+                    info!("connecting to {name} with {:?}", sess.name);
+                    for s in screens.drain(..) {
+                        s.destroy(&vr, &gpu);
+                    }
+                    layouts.save();
+                    let _ = cmds.send(NetCmd::Connect(addr, name.clone()));
+                    conn = Conn::Connecting(name);
+                }
+            }
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let view = View {
+                hosts: hosts.iter().map(|h| h.0.clone()).collect(),
+                host: sel_host
+                    .clone()
+                    .filter(|h| hosts.iter().any(|x| &x.0 == h))
+                    .or_else(|| hosts.first().map(|h| h.0.clone())),
+                sessions: layouts
+                    .recent()
+                    .into_iter()
+                    .map(|i| {
+                        let s = &layouts.sessions[i];
+                        (i, s.name.clone(), when(now_s, s.last_used))
+                    })
+                    .collect(),
+                session: sel_session,
+                active: layouts.active,
+                conn: conn.clone(),
+                collapsed,
+                armed_delete: armed_delete
+                    .filter(|(_, t)| t.elapsed() < REMOVE_CONFIRM)
+                    .map(|(i, _)| i),
+                settings: settings_page,
+                mac: mac_settings.clone(),
+                bars_pinned: layouts.bars_pinned,
+                summon: layouts.summon,
+                autostart,
+            };
+            menu.update(&vr, &view);
+            // Hold the trigger pointing at empty space (no game running, dashboard closed):
+            // the menu comes to where you point.
+            let busy = !layouts.summon
+                || menu.dragging()
+                || group.is_some()
+                || ghost.is_some()
+                || screens
+                    .iter()
+                    .any(|s| s.drag.is_some() || s.group_device.is_some());
+            let on_ours = vr.is_hover_target(menu.overlay)
+                || vr.is_hover_target(stash)
+                || screens
+                    .iter()
+                    .any(|s| vr.is_hover_target(s.overlay) || vr.is_hover_target(s.bar));
+            for (k, slot) in summon.iter_mut().enumerate() {
+                match vr.hand_trigger(k == 1) {
+                    Some((dev, true)) => {
+                        let (t0, blank) = *slot.get_or_insert((
+                            Instant::now(),
+                            !on_ours
+                                && !busy
+                                && !vr.dashboard_visible()
+                                && vr.scene_focus_pid() == 0,
+                        ));
+                        if blank
+                            && t0.elapsed() > SUMMON_HOLD
+                            && let Some(c) = vr.device_pose(dev)
+                        {
+                            // 60 cm out along the controller, where it points
+                            let pos = [0, 1, 2].map(|i| c.m[i][3] - c.m[i][2] * 0.6);
+                            menu.move_to(&vr, pos);
+                            collapsed = false;
+                            layouts.menu = Some(menu.place);
+                            dirty_since.get_or_insert(Instant::now());
+                            info!(
+                                "menu brought to the {} controller",
+                                if k == 1 { "right" } else { "left" }
+                            );
+                            *slot = Some((t0, false)); // once per hold
+                        }
+                    }
+                    _ => *slot = None,
+                }
+            }
             if arrange {
                 // Keep the screens' current left-to-right order and sizes.
                 let hmd = vr.hmd_pose();
@@ -1791,6 +2251,8 @@ fn show(
         s.destroy(&vr, &gpu);
     }
     vr.destroy_overlay(stash);
+    layouts.menu = Some(menu.place);
+    menu.destroy(&vr);
     if dirty_since.is_some() {
         layouts.save();
     }

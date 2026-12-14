@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// mDNS service type the Mac advertises.
 pub const SERVICE_TYPE: &str = "_framedisplay._udp.local.";
 pub const DEFAULT_PORT: u16 = 47_900;
@@ -132,6 +132,14 @@ pub enum ClientMsg {
     /// Where the screens are around you, so the Mac arranges its displays the same way and the
     /// mouse crosses from one to the next where they meet in VR.
     Arrangement(Vec<ScreenRect>),
+    /// A session from the headset's menu: the virtual displays it uses ("Frame Display N"
+    /// numbers) and which of them are portrait. The Mac switches to exactly these.
+    SetDisplays {
+        slots: Vec<u32>,
+        portrait: Vec<u32>,
+    },
+    /// A setting changed in the headset's menu.
+    ChangeSetting(SettingChange),
 }
 
 /// Messages from the Mac (host) to the Frame (client).
@@ -152,6 +160,32 @@ pub enum HostMsg {
         t_us: u64,
     },
     Error(String),
+    /// The Mac's settings, for the headset's menu (sent after Welcome).
+    Settings(HostSettings),
+}
+
+/// The Mac's settings as the headset's menu shows them. Lists are the choices, as labels.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct HostSettings {
+    /// Show the Mac's own display in the headset.
+    pub mirror: bool,
+    pub virtual_count: u32,
+    pub max_virtual: u32,
+    pub resolutions: Vec<String>,
+    pub resolution: u32,
+    pub qualities: Vec<String>,
+    pub quality: u32,
+}
+
+/// One change from the headset's settings page.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum SettingChange {
+    Mirror(bool),
+    VirtualCount(u32),
+    /// Index into `HostSettings::resolutions`.
+    Resolution(u32),
+    /// Index into `HostSettings::qualities`.
+    Quality(u32),
 }
 
 /// Header of one video datagram. The payload (a slice of the encoded frame) follows.

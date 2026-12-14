@@ -20,11 +20,7 @@ use tracing::warn;
 use crate::input;
 use crate::settings::{App, Connection, Resolution, log_path};
 
-const QUALITY: [(&str, u32); 3] = [
-    ("Standard (20 Mbit/s)", 20),
-    ("High (40 Mbit/s)", 40),
-    ("Maximum (80 Mbit/s)", 80),
-];
+use crate::settings::QUALITY;
 
 pub struct Ivars {
     app: Arc<App>,

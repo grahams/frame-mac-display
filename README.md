@@ -38,11 +38,10 @@ cd frame-display-v*-steam-frame
 
 Everything goes into your home folder; the system isn't touched.
 
-**There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts, finds the Mac
-on your network and shows your screens. On the Mac, tick **Open at Login** in the menu so its side
-is always there too. To put the screens away, open the SteamVR dashboard, click **+**, then
-**Frame Display**. Click it again to bring them back. They return by themselves the next time
-SteamVR starts.
+**There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts and shows
+its menu. On the Mac, tick **Open at Login** in the menu so its side is always there too. To
+close Frame Display, open the SteamVR dashboard, click **+**, then **Frame Display**. Click it
+again to open it. It comes back by itself the next time SteamVR starts.
 
 - **Steam library entry (optional):** stop Steam first, then run
   `python3 ~/.local/share/frame-mac-display/steam_shortcut.py` (`--remove` takes it out again).
@@ -54,7 +53,20 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
 ## Using it
 
-**Mac menu:**
+**The menu in VR** floats where you left it. Drag its header to move it, and tap the header to
+fold it down to one line. Hold the trigger while pointing at empty space and the menu comes to
+where you point (not while a game is running).
+- **Computer:** the Macs found on your network.
+- **Session:** a saved setup: where every screen goes, plus how many virtual displays the Mac
+  has and which are portrait. Pick one, or **New session**, then **Connect**. Tapping another
+  session while connected switches to it. × deletes a session (tap twice).
+- **Bring screens to me:** every screen comes back in a row in front of you, if any got lost.
+- **Settings:**
+  - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
+  - *Headset:* control bars fading or always shown, holding the trigger for the menu, and
+    starting with SteamVR.
+
+**Mac menu bar:**
 - **Show Mac Display in Headset:** mirrors the Mac's own screen.
 - **Virtual Displays:** sets how many extra monitors there are (0–6).
 - **Resolution and Quality:** set the picture size and the stream's quality.

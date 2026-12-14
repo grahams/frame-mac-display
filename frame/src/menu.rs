@@ -1,0 +1,838 @@
+//! The floating menu: pick a computer and a session (or start a new one), connect and
+//! disconnect. Drag its header to park it anywhere; tap the header to fold it down to one
+//! line.
+//!
+//! The panel is one raw image, redrawn only when what it shows changes (raw uploads are costly
+//! for the compositor) and at most a few times a second.
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use proto::HostSettings;
+
+use crate::art::{self, Chip, INK, LAVENDER, WHITE};
+use crate::layout::{self, Mat3, Placement};
+use crate::openvr::{OverlayHandle, Vr, sys};
+
+pub const MENU_W_PX: u32 = 640;
+pub const MENU_W_M: f32 = 0.30;
+const PAD: f32 = 22.0;
+const ROW_H: f32 = 58.0;
+const ROW_GAP: f32 = 10.0;
+const HEADER_H: f32 = 74.0;
+const SKY: [f32; 3] = [159.0, 216.0, 255.0];
+const MINT: [f32; 3] = [158.0, 230.0, 196.0];
+const PINK: [f32; 3] = [255.0, 179.0, 209.0];
+const CORAL: [f32; 3] = [255.0, 128.0, 128.0];
+const CARD: [f32; 3] = [250.0, 248.0, 255.0];
+const GREY: [f32; 3] = [110.0, 110.0, 120.0];
+
+static FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSans-Bold.ttf");
+
+/// Text drawing with the bundled Noto Sans Bold.
+pub struct Text {
+    font: fontdue::Font,
+}
+
+impl Text {
+    pub fn new() -> Self {
+        let font = fontdue::Font::from_bytes(FONT_BYTES, fontdue::FontSettings::default())
+            .expect("bundled font");
+        Text { font }
+    }
+
+    pub fn width(&self, s: &str, px: f32) -> f32 {
+        s.chars()
+            .map(|c| self.font.metrics(c, px).advance_width)
+            .sum()
+    }
+
+    /// `s` shortened with "…" to fit `max` pixels.
+    pub fn fit(&self, s: &str, px: f32, max: f32) -> String {
+        if self.width(s, px) <= max {
+            return s.to_string();
+        }
+        let mut out: String = s.to_string();
+        while !out.is_empty() && self.width(&format!("{out}…"), px) > max {
+            out.pop();
+        }
+        format!("{}…", out.trim_end())
+    }
+
+    /// Draw `s` with its baseline at `baseline`, starting at `x`, into an RGBA image `w` wide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        img: &mut [u8],
+        w: u32,
+        x: f32,
+        baseline: f32,
+        s: &str,
+        px: f32,
+        col: [f32; 3],
+    ) {
+        let h = img.len() as i32 / (w as i32 * 4);
+        let mut pen = x;
+        for c in s.chars() {
+            let (m, bmp) = self.font.rasterize(c, px);
+            let gx = (pen + m.xmin as f32).round() as i32;
+            let gy = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
+            for row in 0..m.height as i32 {
+                for colx in 0..m.width as i32 {
+                    let (x, y) = (gx + colx, gy + row);
+                    if x < 0 || y < 0 || x >= w as i32 || y >= h {
+                        continue;
+                    }
+                    let k = bmp[(row * m.width as i32 + colx) as usize] as f32 / 255.0;
+                    if k == 0.0 {
+                        continue;
+                    }
+                    let o = ((y * w as i32 + x) * 4) as usize;
+                    for i in 0..3 {
+                        img[o + i] = (img[o + i] as f32 * (1.0 - k) + col[i] * k) as u8;
+                    }
+                    img[o + 3] = img[o + 3].max((k * 255.0) as u8);
+                }
+            }
+            pen += m.advance_width;
+        }
+    }
+}
+
+/// The connection as the menu shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Conn {
+    Idle,
+    Connecting(String),
+    Connected(String),
+    /// Trying again after a failure (the reason).
+    Retrying(String, String),
+}
+
+/// What the menu shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub hosts: Vec<String>,
+    pub host: Option<String>,
+    /// (index into the saved sessions, name, detail), most recent first.
+    pub sessions: Vec<(usize, String, String)>,
+    /// The highlighted session (None: "New session").
+    pub session: Option<usize>,
+    /// The session in use while connected (it can't be deleted then).
+    pub active: Option<usize>,
+    pub conn: Conn,
+    pub collapsed: bool,
+    pub armed_delete: Option<usize>,
+    /// The settings page instead of the main one.
+    pub settings: bool,
+    /// The Mac's settings (while connected).
+    pub mac: Option<HostSettings>,
+    pub bars_pinned: bool,
+    pub summon: bool,
+    /// None: unknown.
+    pub autostart: Option<bool>,
+}
+
+/// Something on the panel that can be tapped.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    Header,
+    Host(String),
+    Session(usize),
+    NewSession,
+    Delete(usize),
+    /// Bring every screen back around you (when they're lost or far away).
+    Recenter,
+    Main,
+    /// Open the settings page / back to the main page.
+    Settings,
+    Back,
+    Mirror,
+    VirtualMinus,
+    VirtualPlus,
+    Resolution,
+    Quality,
+    Bars,
+    Summon,
+    Autostart,
+}
+
+type Rect = (f32, f32, f32, f32);
+
+/// Draw the panel: RGBA image, its height, and the tappable areas.
+pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
+    let w = MENU_W_PX as f32;
+    let (shadow, border) = (8.0, 5.0);
+    let inner = (PAD, w - PAD - shadow);
+    let mut hits: Vec<(Rect, Hit)> = Vec::new();
+    let mut chips: Vec<Chip> = Vec::new();
+    let mut labels: Vec<(f32, f32, String, f32, [f32; 3])> = Vec::new(); // x, baseline, text, px, colour
+    let mut y = PAD;
+
+    // header: title (or, folded, where you are), and a fold mark
+    let status = match &v.conn {
+        Conn::Idle => "Not connected".to_string(),
+        Conn::Connecting(h) => format!("Connecting to {h}…"),
+        Conn::Connected(h) => {
+            let s = v
+                .active
+                .and_then(|a| v.sessions.iter().find(|s| s.0 == a))
+                .map(|s| s.1.clone());
+            match s {
+                Some(s) => format!("{h} · {s}"),
+                None => h.clone(),
+            }
+        }
+        Conn::Retrying(h, _) => format!("Reaching {h}…"),
+    };
+    let title = if v.collapsed {
+        status.clone()
+    } else {
+        "Frame Display".to_string()
+    };
+    chips.push((inner.0, y, inner.1, y + HEADER_H, 22.0, LAVENDER));
+    let dot = match v.conn {
+        Conn::Connected(_) => MINT,
+        Conn::Idle => WHITE,
+        _ => [255.0, 214.0, 170.0],
+    };
+    chips.push((
+        inner.0 + 18.0,
+        y + HEADER_H / 2.0 - 10.0,
+        inner.0 + 38.0,
+        y + HEADER_H / 2.0 + 10.0,
+        10.0,
+        dot,
+    ));
+    labels.push((
+        inner.0 + 54.0,
+        y + HEADER_H / 2.0 + 11.0,
+        text.fit(&title, 30.0, inner.1 - inner.0 - 120.0),
+        30.0,
+        INK,
+    ));
+    labels.push((
+        inner.1 - 46.0,
+        y + HEADER_H / 2.0 + 11.0,
+        if v.collapsed { "+" } else { "–" }.into(),
+        34.0,
+        INK,
+    ));
+    hits.push(((inner.0, y, inner.1, y + HEADER_H), Hit::Header));
+    y += HEADER_H + 22.0;
+
+    if !v.collapsed && v.settings {
+        settings_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed {
+        let section = |labels: &mut Vec<_>, y: &mut f32, s: &str| {
+            labels.push((inner.0 + 6.0, *y + 22.0, s.to_string(), 20.0, GREY));
+            *y += 36.0;
+        };
+        let row = |chips: &mut Vec<Chip>,
+                   hits: &mut Vec<(Rect, Hit)>,
+                   y: &mut f32,
+                   x1: f32,
+                   fill,
+                   hit| {
+            chips.push((inner.0, *y, x1, *y + ROW_H, 14.0, fill));
+            hits.push(((inner.0, *y, x1, *y + ROW_H), hit));
+        };
+        // computers
+        section(&mut labels, &mut y, "COMPUTER");
+        if v.hosts.is_empty() {
+            labels.push((
+                inner.0 + 6.0,
+                y + 26.0,
+                "Looking for your Mac…".into(),
+                26.0,
+                INK,
+            ));
+            labels.push((
+                inner.0 + 6.0,
+                y + 56.0,
+                "Open Frame Display on it (same network).".into(),
+                20.0,
+                GREY,
+            ));
+            y += 72.0;
+        }
+        for h in &v.hosts {
+            let on = v.host.as_deref() == Some(h);
+            row(
+                &mut chips,
+                &mut hits,
+                &mut y,
+                inner.1,
+                if on { SKY } else { WHITE },
+                Hit::Host(h.clone()),
+            );
+            let connected = matches!(&v.conn, Conn::Connected(c) if c == h);
+            let name = text.fit(h, 26.0, inner.1 - inner.0 - 150.0);
+            labels.push((inner.0 + 20.0, y + 39.0, name, 26.0, INK));
+            if connected {
+                labels.push((inner.1 - 140.0, y + 37.0, "connected".into(), 20.0, INK));
+            }
+            y += ROW_H + ROW_GAP;
+        }
+        y += 12.0;
+        // sessions
+        section(&mut labels, &mut y, "SESSION");
+        for (i, name, detail) in &v.sessions {
+            let on = v.session == Some(*i);
+            let deletable = v.active != Some(*i) || v.conn == Conn::Idle;
+            let x1 = if deletable {
+                inner.1 - ROW_H - 10.0
+            } else {
+                inner.1
+            };
+            row(
+                &mut chips,
+                &mut hits,
+                &mut y,
+                x1,
+                if on { MINT } else { WHITE },
+                Hit::Session(*i),
+            );
+            labels.push((
+                inner.0 + 20.0,
+                y + 39.0,
+                text.fit(name, 26.0, x1 - inner.0 - 170.0),
+                26.0,
+                INK,
+            ));
+            let dw = text.width(detail, 20.0);
+            labels.push((x1 - 18.0 - dw, y + 37.0, detail.clone(), 20.0, GREY));
+            if deletable {
+                let armed = v.armed_delete == Some(*i);
+                chips.push((
+                    inner.1 - ROW_H,
+                    y,
+                    inner.1,
+                    y + ROW_H,
+                    14.0,
+                    if armed { CORAL } else { PINK },
+                ));
+                hits.push(((inner.1 - ROW_H, y, inner.1, y + ROW_H), Hit::Delete(*i)));
+                let mark = if armed { "?" } else { "×" };
+                let mw = text.width(mark, 30.0);
+                labels.push((
+                    inner.1 - ROW_H / 2.0 - mw / 2.0,
+                    y + 40.0,
+                    mark.into(),
+                    30.0,
+                    INK,
+                ));
+            }
+            y += ROW_H + ROW_GAP;
+        }
+        let on = v.session.is_none();
+        row(
+            &mut chips,
+            &mut hits,
+            &mut y,
+            inner.1,
+            if on { MINT } else { WHITE },
+            Hit::NewSession,
+        );
+        labels.push((inner.0 + 20.0, y + 39.0, "+  New session".into(), 26.0, INK));
+        y += ROW_H + ROW_GAP + 14.0;
+        // settings
+        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
+        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::Settings));
+        labels.push((inner.0 + 20.0, y + 39.0, "Settings".into(), 26.0, INK));
+        labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
+        y += ROW_H + ROW_GAP + 14.0;
+
+        // what is happening, and the main button
+        let (line, button, fill) = match &v.conn {
+            Conn::Idle => (
+                if v.hosts.is_empty() {
+                    String::new()
+                } else {
+                    "Pick a computer and a session.".into()
+                },
+                "Connect",
+                SKY,
+            ),
+            Conn::Connecting(h) => (format!("Connecting to {h}…"), "Cancel", PINK),
+            Conn::Connected(h) => (format!("Connected to {h}."), "Disconnect", PINK),
+            Conn::Retrying(h, why) => (format!("Can't reach {h}: {why}"), "Cancel", PINK),
+        };
+        if !line.is_empty() {
+            labels.push((
+                inner.0 + 6.0,
+                y + 24.0,
+                text.fit(&line, 22.0, inner.1 - inner.0 - 12.0),
+                22.0,
+                INK,
+            ));
+            y += 44.0;
+        }
+        let bh = 74.0;
+        if matches!(v.conn, Conn::Connected(_)) {
+            chips.push((inner.0, y, inner.1, y + bh, 20.0, SKY));
+            hits.push(((inner.0, y, inner.1, y + bh), Hit::Recenter));
+            let rw = text.width("Bring screens to me", 30.0);
+            labels.push((
+                (inner.0 + inner.1) / 2.0 - rw / 2.0,
+                y + 48.0,
+                "Bring screens to me".into(),
+                30.0,
+                INK,
+            ));
+            y += bh + 14.0;
+        }
+        chips.push((inner.0, y, inner.1, y + bh, 20.0, fill));
+        hits.push(((inner.0, y, inner.1, y + bh), Hit::Main));
+        let bw = text.width(button, 32.0);
+        labels.push((
+            (inner.0 + inner.1) / 2.0 - bw / 2.0,
+            y + 49.0,
+            button.into(),
+            32.0,
+            INK,
+        ));
+        y += bh + 6.0;
+    }
+    let h_px = (y + PAD + shadow).ceil() as u32;
+    // the card behind it all
+    let mut all: Vec<Chip> = vec![(
+        6.0,
+        6.0,
+        w - shadow - 2.0,
+        h_px as f32 - shadow - 2.0,
+        28.0,
+        CARD,
+    )];
+    all.extend(chips);
+    let mut img = art::paint(MENU_W_PX, h_px, &all, &[], 6.0, border);
+    for (x, base, s, px, col) in labels {
+        text.draw(&mut img, MENU_W_PX, x, base, &s, px, col);
+    }
+    (img, h_px, hits)
+}
+
+type Label = (f32, f32, String, f32, [f32; 3]);
+
+/// The settings page: the Mac's (while connected) and the headset's.
+fn settings_page(
+    text: &Text,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    let section = |labels: &mut Vec<Label>, y: &mut f32, s: &str| {
+        labels.push((inner.0 + 6.0, *y + 22.0, s.to_string(), 20.0, GREY));
+        *y += 36.0;
+    };
+    // a row: name on the left, value on the right; the whole row is the button
+    let setting = |chips: &mut Vec<Chip>,
+                   hits: &mut Vec<(Rect, Hit)>,
+                   labels: &mut Vec<Label>,
+                   y: &mut f32,
+                   name: &str,
+                   value: &str,
+                   on: bool,
+                   hit: Hit| {
+        chips.push((
+            inner.0,
+            *y,
+            inner.1,
+            *y + ROW_H,
+            14.0,
+            if on { MINT } else { WHITE },
+        ));
+        hits.push(((inner.0, *y, inner.1, *y + ROW_H), hit));
+        labels.push((inner.0 + 20.0, *y + 38.0, name.to_string(), 24.0, INK));
+        let room = inner.1 - inner.0 - text.width(name, 24.0) - 60.0;
+        let val = text.fit(value, 22.0, room);
+        let vw = text.width(&val, 22.0);
+        labels.push((inner.1 - 20.0 - vw, *y + 37.0, val, 22.0, INK));
+        *y += ROW_H + ROW_GAP;
+    };
+    let onoff = |b: bool| if b { "On" } else { "Off" };
+    section(labels, y, "MAC");
+    match &v.mac {
+        Some(m) => {
+            setting(
+                chips,
+                hits,
+                labels,
+                y,
+                "Mac display in headset",
+                onoff(m.mirror),
+                m.mirror,
+                Hit::Mirror,
+            );
+            // virtual displays: − count +
+            chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, WHITE));
+            labels.push((
+                inner.0 + 20.0,
+                *y + 38.0,
+                "Virtual displays".into(),
+                24.0,
+                INK,
+            ));
+            let bw = ROW_H;
+            let plus = (inner.1 - bw, inner.1);
+            let minus = (plus.0 - 70.0 - bw, plus.0 - 70.0);
+            for ((x0, x1), hit, mark) in [
+                (minus, Hit::VirtualMinus, "−"),
+                (plus, Hit::VirtualPlus, "+"),
+            ] {
+                chips.push((x0, *y, x1, *y + ROW_H, 14.0, SKY));
+                hits.push(((x0, *y, x1, *y + ROW_H), hit));
+                let mw = text.width(mark, 32.0);
+                labels.push((
+                    (x0 + x1) / 2.0 - mw / 2.0,
+                    *y + 40.0,
+                    mark.into(),
+                    32.0,
+                    INK,
+                ));
+            }
+            let n = m.virtual_count.to_string();
+            let nw = text.width(&n, 28.0);
+            labels.push(((minus.1 + plus.0) / 2.0 - nw / 2.0, *y + 40.0, n, 28.0, INK));
+            *y += ROW_H + ROW_GAP;
+            let res = m
+                .resolutions
+                .get(m.resolution as usize)
+                .cloned()
+                .unwrap_or_default();
+            let res = res.split(" (").next().unwrap_or("").to_string();
+            setting(
+                chips,
+                hits,
+                labels,
+                y,
+                "Resolution",
+                &res,
+                false,
+                Hit::Resolution,
+            );
+            let q = m
+                .qualities
+                .get(m.quality as usize)
+                .cloned()
+                .unwrap_or_default();
+            setting(chips, hits, labels, y, "Quality", &q, false, Hit::Quality);
+        }
+        None => {
+            labels.push((
+                inner.0 + 6.0,
+                *y + 24.0,
+                "Connect to change the Mac's settings.".into(),
+                22.0,
+                GREY,
+            ));
+            *y += 44.0;
+        }
+    }
+    *y += 12.0;
+    section(labels, y, "HEADSET");
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        "Control bars",
+        if v.bars_pinned {
+            "Always shown"
+        } else {
+            "Fade"
+        },
+        v.bars_pinned,
+        Hit::Bars,
+    );
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        "Hold trigger for menu",
+        onoff(v.summon),
+        v.summon,
+        Hit::Summon,
+    );
+    let auto = v.autostart.map_or("?", onoff);
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        "Start with SteamVR",
+        auto,
+        v.autostart == Some(true),
+        Hit::Autostart,
+    );
+    *y += 14.0;
+    let bh = 74.0;
+    chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
+    hits.push(((inner.0, *y, inner.1, *y + bh), Hit::Back));
+    let bw = text.width("Back", 32.0);
+    labels.push((
+        (inner.0 + inner.1) / 2.0 - bw / 2.0,
+        *y + 49.0,
+        "Back".into(),
+        32.0,
+        INK,
+    ));
+    *y += bh + 6.0;
+}
+
+/// The panel in VR.
+pub struct Menu {
+    pub overlay: OverlayHandle,
+    pub place: Placement,
+    text: Text,
+    hits: Vec<(Rect, Hit)>,
+    h_px: u32,
+    shown: Option<View>,
+    last_upload: Instant,
+    drag: Option<MenuDrag>,
+}
+
+struct MenuDrag {
+    device: u32,
+    rot: Mat3,
+    offset: [f32; 3],
+    t0: Instant,
+    start: [f32; 3],
+    moved: bool,
+}
+
+/// What the user did on the panel.
+#[derive(Debug, PartialEq)]
+pub enum MenuEvent {
+    Tap(Hit),
+    /// Header tapped (not dragged): fold or unfold.
+    Fold,
+    /// Moved: save where it is.
+    Moved,
+}
+
+impl Menu {
+    pub fn new(vr: &Vr, place: Placement) -> Result<Self> {
+        let overlay = vr.create_overlay("frame-mac-display.menu", "Frame Display")?;
+        vr.set_width(overlay, MENU_W_M)?;
+        let mut m = Menu {
+            overlay,
+            place,
+            text: Text::new(),
+            hits: Vec::new(),
+            h_px: 0,
+            shown: None,
+            last_upload: Instant::now() - Duration::from_secs(1),
+            drag: None,
+        };
+        m.place.width_m = MENU_W_M;
+        vr.set_transform(overlay, &m.place.transform())?;
+        Ok(m)
+    }
+
+    /// Where the panel goes the first time: low and to the left, facing you.
+    pub fn default_place(hmd: Option<&sys::HmdMatrix34_t>) -> Placement {
+        let (eye, fwd) = layout::viewer(hmd);
+        let a = fwd + 0.55; // to the left
+        let pos = [
+            eye[0] + a.sin() * 0.65,
+            eye[1] - 0.3,
+            eye[2] + a.cos() * 0.65,
+        ];
+        let mut p = Placement::new(pos, MENU_W_M);
+        p.face(eye);
+        p.pitch = 0.35; // tipped back a little, like a lectern
+        p
+    }
+
+    /// Bring the panel to `pos` (facing you).
+    pub fn move_to(&mut self, vr: &Vr, pos: [f32; 3]) {
+        let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+        self.place.pos = pos;
+        self.place.face(eye);
+        let _ = vr.set_transform(self.overlay, &self.place.transform());
+    }
+
+    /// Redraw if what it shows changed (throttled), and show it.
+    pub fn update(&mut self, vr: &Vr, v: &View) {
+        if self.shown.as_ref() == Some(v) || self.last_upload.elapsed() < Duration::from_millis(250)
+        {
+            return;
+        }
+        let (mut img, h, hits) = render(&self.text, v);
+        if vr
+            .set_raw_once(self.overlay, &mut img, MENU_W_PX, h)
+            .is_ok()
+        {
+            if h != self.h_px {
+                let _ = vr.enable_mouse(self.overlay, MENU_W_PX as f32, h as f32);
+                self.h_px = h;
+            }
+            self.hits = hits;
+            self.shown = Some(v.clone());
+            self.last_upload = Instant::now();
+            let _ = vr.show(self.overlay);
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Laser input on the panel, and moving it while its header is held.
+    pub fn handle(&mut self, vr: &Vr) -> Vec<MenuEvent> {
+        let mut out = Vec::new();
+        while let Some(ev) = vr.poll_overlay_event(self.overlay) {
+            let t = ev.eventType;
+            if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+                let m = unsafe { ev.data.mouse };
+                let (x, y) = (m.x, self.h_px as f32 - m.y); // laser y counts from the bottom
+                let hit = self
+                    .hits
+                    .iter()
+                    .find(|((x0, y0, x1, y1), _)| x >= *x0 && x <= *x1 && y >= *y0 && y <= *y1)
+                    .map(|(_, h)| h.clone());
+                match hit {
+                    Some(Hit::Header) => {
+                        let dev = ev.trackedDeviceIndex;
+                        if let Some(c) = vr.device_pose(dev) {
+                            let rc = layout::rotation_of(&c);
+                            let cm = c.m;
+                            let rel = [0, 1, 2].map(|i| self.place.pos[i] - cm[i][3]);
+                            let offset = [0, 1, 2].map(|i| (0..3).map(|r| cm[r][i] * rel[r]).sum());
+                            let rot =
+                                layout::mat_mul(&layout::transpose(&rc), &self.place.rotation());
+                            self.drag = Some(MenuDrag {
+                                device: dev,
+                                rot,
+                                offset,
+                                t0: Instant::now(),
+                                start: self.place.pos,
+                                moved: false,
+                            });
+                        }
+                    }
+                    Some(h) => out.push(MenuEvent::Tap(h)),
+                    None => {}
+                }
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                && let Some(d) = self.drag.take()
+            {
+                out.push(if d.moved || d.t0.elapsed() > Duration::from_millis(400) {
+                    MenuEvent::Moved
+                } else {
+                    MenuEvent::Fold
+                });
+            }
+        }
+        if let Some(d) = &mut self.drag
+            && let Some(c) = vr.device_pose(d.device)
+        {
+            let r = layout::mat_mul(&layout::rotation_of(&c), &d.rot);
+            let cm = c.m;
+            self.place.pos =
+                [0, 1, 2].map(|r| cm[r][3] + (0..3).map(|i| cm[r][i] * d.offset[i]).sum::<f32>());
+            self.place.set_rotation(&r);
+            let shift: f32 = (0..3)
+                .map(|i| (self.place.pos[i] - d.start[i]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            d.moved |= shift > 0.015;
+            let _ = vr.set_transform(self.overlay, &self.place.transform());
+        }
+        out
+    }
+
+    pub fn destroy(self, vr: &Vr) {
+        vr.destroy_overlay(self.overlay);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> View {
+        View {
+            hosts: vec!["MacBook Pro".into(), "Studio".into()],
+            host: Some("MacBook Pro".into()),
+            sessions: vec![
+                (1, "Desk".into(), "3 screens".into()),
+                (0, "Couch".into(), "1 screen".into()),
+            ],
+            session: Some(1),
+            active: Some(1),
+            conn: Conn::Connected("MacBook Pro".into()),
+            collapsed: false,
+            armed_delete: None,
+            settings: false,
+            mac: Some(HostSettings {
+                mirror: true,
+                virtual_count: 2,
+                max_virtual: 6,
+                resolutions: vec![
+                    "1920 × 1080".into(),
+                    "1920 × 1080 HiDPI (3840 × 2160 px)".into(),
+                ],
+                resolution: 1,
+                qualities: vec!["High (40 Mbit/s)".into()],
+                quality: 0,
+            }),
+            bars_pinned: false,
+            summon: true,
+            autostart: Some(true),
+        }
+    }
+
+    #[test]
+    fn panel_draws_and_has_its_buttons() {
+        let t = Text::new();
+        let (img, h, hits) = render(&t, &view());
+        assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
+        assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
+        assert!(has(Hit::Delete(0)), "other sessions can be deleted");
+        assert!(!has(Hit::Delete(1)), "not the one in use");
+        // folded: just the header
+        let mut v = view();
+        v.collapsed = true;
+        let (_, hf, hits) = render(&t, &v);
+        assert!(hf < 160 && hits.len() == 1, "{hf}");
+        // settings page
+        let mut v = view();
+        v.settings = true;
+        let (_, _, hits) = render(&t, &v);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(
+            has(Hit::Mirror)
+                && has(Hit::VirtualPlus)
+                && has(Hit::Quality)
+                && has(Hit::Autostart)
+                && has(Hit::Back)
+        );
+        if let Ok(p) = std::env::var("MENU_PPM") {
+            let mut v2 = view();
+            v2.conn = Conn::Idle;
+            v2.hosts.clear();
+            let mut v3 = view();
+            v3.settings = true;
+            for (k, vv) in [view(), v2, v3].iter().enumerate() {
+                let (img, h, _) = render(&t, vv);
+                let mut out = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
+                for px in img.as_chunks::<4>().0 {
+                    let a = px[3] as u32;
+                    out.extend(
+                        [0, 1, 2].map(|c| ((px[c] as u32 * a + 90 * (255 - a)) / 255) as u8),
+                    );
+                }
+                std::fs::write(format!("{p}.{k}.ppm"), out).unwrap();
+            }
+        }
+    }
+}

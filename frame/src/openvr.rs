@@ -213,6 +213,49 @@ impl Vr {
         call!(self.overlay, SetOverlayTextureBounds(h, &mut b));
     }
 
+    /// A hand controller (left or right): its device index, and whether its trigger is held.
+    pub fn hand_trigger(&self, right: bool) -> Option<(u32, bool)> {
+        let role = if right {
+            ETrackedControllerRole_ETrackedControllerRole_TrackedControllerRole_RightHand
+        } else {
+            ETrackedControllerRole_ETrackedControllerRole_TrackedControllerRole_LeftHand
+        };
+        let dev = call!(self.system, GetTrackedDeviceIndexForControllerRole(role));
+        if u64::from(dev) == k_unTrackedDeviceIndexInvalid {
+            return None;
+        }
+        let mut st: VRControllerState_t = unsafe { std::mem::zeroed() };
+        let ok = call!(
+            self.system,
+            GetControllerState(
+                dev,
+                &mut st,
+                std::mem::size_of::<VRControllerState_t>() as u32
+            )
+        );
+        if !ok {
+            return None;
+        }
+        let pressed =
+            st.ulButtonPressed & (1u64 << EVRButtonId_EVRButtonId_k_EButton_SteamVR_Trigger) != 0
+                || st.rAxis[1].x > 0.8;
+        Some((dev, pressed))
+    }
+
+    /// The process with the scene focus (a game), or 0.
+    pub fn scene_focus_pid(&self) -> u32 {
+        call!(self.compositor, GetCurrentSceneFocusProcess())
+    }
+
+    /// Whether the laser is on this overlay right now.
+    pub fn is_hover_target(&self, h: OverlayHandle) -> bool {
+        call!(self.overlay, IsHoverTargetOverlay(h))
+    }
+
+    pub fn dashboard_visible(&self) -> bool {
+        call!(self.overlay, IsDashboardVisible())
+    }
+
     pub fn set_alpha(&self, h: OverlayHandle, alpha: f32) {
         let e = call!(self.overlay, SetOverlayAlpha(h, alpha));
         if e != 0 {

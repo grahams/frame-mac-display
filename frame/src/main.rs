@@ -11,6 +11,8 @@ mod gpu;
 #[cfg(target_os = "linux")]
 mod layout;
 #[cfg(target_os = "linux")]
+mod menu;
+#[cfg(target_os = "linux")]
 mod openvr;
 #[cfg(target_os = "linux")]
 mod play;
@@ -29,6 +31,22 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         #[cfg(target_os = "linux")]
         Some("selftest") => selftest::run(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("probe-input") => {
+            // Dev aid: what this app can see of the controllers (summoning the menu).
+            let vr = openvr::Vr::init_overlay()?;
+            for _ in 0..40 {
+                println!(
+                    "left {:?}  right {:?}  scene pid {}  dashboard {}",
+                    vr.hand_trigger(false),
+                    vr.hand_trigger(true),
+                    vr.scene_focus_pid(),
+                    vr.dashboard_visible()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Ok(())
+        }
         #[cfg(target_os = "linux")]
         Some("play") => play::run(&args[1..]),
         #[cfg(target_os = "linux")]

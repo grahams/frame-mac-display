@@ -275,6 +275,7 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         },
     )
     .await?;
+    net::send_msg(&mut tx, &HostMsg::Settings(app.settings().for_headset())).await?;
     app.set_status(|st| {
         st.connection = Connection::Connected {
             device: device.clone(),
@@ -452,6 +453,27 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                     ClientMsg::Arrangement(rects) => {
                         let cg_of = |d: u32| streams.get(d as usize).map(|s| s.cg_id);
                         crate::arrange::apply(&rects, cg_of);
+                    }
+                    ClientMsg::SetDisplays { slots, portrait } => {
+                        let changed = {
+                            let mut probe = app.settings();
+                            probe.set_layout(&slots, &portrait)
+                        };
+                        if changed {
+                            info!("headset session: virtual displays {slots:?}, portrait {portrait:?}");
+                            app.update_settings(|s| {
+                                s.set_layout(&slots, &portrait);
+                            });
+                        }
+                    }
+                    ClientMsg::ChangeSetting(c) => {
+                        let changed = app.settings().apply(&c);
+                        if changed {
+                            info!("headset: {c:?}");
+                            app.update_settings(|s| {
+                                s.apply(&c);
+                            });
+                        }
                     }
                     other => info!("client: {other:?} (not handled yet)"),
                 }
