@@ -25,16 +25,21 @@ use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
-const BAR_PX: (u32, u32) = (900, 72);
-const BAR_W_M: f32 = 0.44;
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ move all ][ rotate ][ add ][ × ]
+const BAR_PX: (u32, u32) = (992, 72);
+const BAR_W_M: f32 = 0.485;
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ move all ][ ghost ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
 const ZONE_GRIP: (f32, f32) = (188.0, 520.0);
 const ZONE_ALL: (f32, f32) = (532.0, 616.0);
-const ZONE_ROTATE: (f32, f32) = (624.0, 708.0);
-const ZONE_ADD: (f32, f32) = (716.0, 800.0);
-const ZONE_REMOVE: (f32, f32) = (808.0, 892.0);
+const ZONE_GHOST: (f32, f32) = (624.0, 708.0);
+const ZONE_ROTATE: (f32, f32) = (716.0, 800.0);
+const ZONE_ADD: (f32, f32) = (808.0, 892.0);
+const ZONE_REMOVE: (f32, f32) = (900.0, 984.0);
+/// Screen opacity steps for the ghost button (1 = solid).
+const OPACITY_STEPS: [f32; 3] = [1.0, 0.7, 0.45];
+/// The bar shows while you point at its screen, and hides this long after.
+const BAR_LINGER: Duration = Duration::from_millis(2500);
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 const SIZE_STEP: f32 = 1.15;
@@ -276,11 +281,14 @@ struct Screen {
     /// Number badge, shown while arranging.
     badge: OverlayHandle,
     badge_shown: bool,
+    /// When the laser was last on this screen or its bar (the bar hides a while after).
+    last_hover: Instant,
+    bar_shown: bool,
 }
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ move all ][ rotate ][ add ][ × ]
+///   [ − ][ + ]  ═══ grip ═══  [ move all ][ ghost ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
 fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
     const INK: [f32; 3] = [17.0, 17.0, 17.0];
@@ -299,6 +307,7 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_PLUS, WHITE, 14.0),
         (ZONE_GRIP, LAVENDER, 32.0),
         (ZONE_ALL, SKY, 14.0),
+        (ZONE_GHOST, [236.0, 236.0, 246.0], 14.0),
         (ZONE_ADD, MINT, 14.0),
     ];
     if removable {
@@ -349,6 +358,26 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
             ty - dy * 7.0 + dx * 6.0,
             2.5,
         );
+    }
+    // ghost (see-through): a circle, half filled
+    let (hx, hr) = (mid(ZONE_GHOST), 14.0);
+    for k in 0..20 {
+        let (a0, a1) = (
+            k as f32 / 20.0 * std::f32::consts::TAU,
+            (k + 1) as f32 / 20.0 * std::f32::consts::TAU,
+        );
+        line(
+            hx + hr * a0.cos(),
+            cy + hr * a0.sin(),
+            hx + hr * a1.cos(),
+            cy + hr * a1.sin(),
+            2.5,
+        );
+    }
+    for k in 0..7 {
+        let x = hx - hr + 2.0 + k as f32 * 2.0;
+        let half = (hr * hr - (x - hx).powi(2)).max(0.0).sqrt();
+        line(x, cy - half, x, cy + half, 1.6);
     }
     // add: a screen outline with a plus beside it
     let (ax, s) = (mid(ZONE_ADD) - 7.0, 3.0);
@@ -565,6 +594,8 @@ enum Action {
     RemoveDisplay,
     /// Rotate: portrait ↔ landscape.
     Rotate,
+    /// Ghost: step every screen's see-through level.
+    Ghost,
 }
 
 impl Screen {
@@ -624,6 +655,8 @@ impl Screen {
             group_device: None,
             badge,
             badge_shown: false,
+            last_hover: Instant::now(), // show the bar briefly when the screen appears
+            bar_shown: true,
         };
         s.apply_placement(vr)?;
         vr.show(overlay)?;
@@ -642,6 +675,23 @@ impl Screen {
         let bar_h = BAR_W_M * BAR_PX.1 as f32 / BAR_PX.0 as f32;
         vr.set_transform(self.badge, &self.place.badge_transform())?;
         vr.set_transform(self.bar, &self.place.bar_transform(self.height_m(), bar_h))
+    }
+
+    /// Show the bar while it is in use or recently pointed at; hide it otherwise.
+    fn update_bar(&mut self, vr: &Vr, busy: bool) {
+        let on = busy
+            || self.drag.is_some()
+            || self.group_device.is_some()
+            || self.remove_armed.is_some()
+            || self.last_hover.elapsed() < BAR_LINGER;
+        if on != self.bar_shown {
+            if on {
+                let _ = vr.show(self.bar);
+            } else {
+                vr.hide(self.bar);
+            }
+            self.bar_shown = on;
+        }
     }
 
     /// Show or hide the number badge (only calls SteamVR when it changes).
@@ -737,6 +787,7 @@ impl Screen {
         let (w, h) = (self.info.width as f32, self.info.height as f32);
         let id = self.info.id;
         while let Some(ev) = vr.poll_overlay_event(self.overlay) {
+            self.last_hover = Instant::now();
             let t = ev.eventType;
             if t == sys::EVREventType_EVREventType_VREvent_MouseMove {
                 let m = unsafe { ev.data.mouse };
@@ -779,6 +830,7 @@ impl Screen {
         }
         let removable = self.info.kind == proto::DisplayKind::Virtual;
         while let Some(ev) = vr.poll_overlay_event(self.bar) {
+            self.last_hover = Instant::now();
             let t = ev.eventType;
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
                 let x = unsafe { ev.data.mouse }.x;
@@ -795,6 +847,8 @@ impl Screen {
                 } else if within(ZONE_ALL) {
                     self.group_device = Some(ev.trackedDeviceIndex);
                     action = action.max(Action::GroupGrab);
+                } else if within(ZONE_GHOST) {
+                    action = action.max(Action::Ghost);
                 } else if removable && within(ZONE_ROTATE) {
                     action = action.max(Action::Rotate);
                 } else if within(ZONE_ADD) {
@@ -907,6 +961,46 @@ fn controller_yaw(c: &sys::HmdMatrix34_t) -> f32 {
     fx.atan2(fz)
 }
 
+/// Tell the Mac where the screens are around you (unrolled onto a wall at the main screen's
+/// distance), so it arranges its displays to match and the mouse crosses where they meet.
+fn send_arrangement(
+    screens: &[Screen],
+    vr: &Vr,
+    ctl: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+) {
+    let Some(main) = screens
+        .iter()
+        .find(|s| s.info.kind == proto::DisplayKind::Mirror)
+        .or(screens.first())
+    else {
+        return;
+    };
+    let (eye, _) = layout::viewer(vr.hmd_pose().as_ref());
+    let polar = |p: &Placement| {
+        let (dx, dz) = (p.pos[0] - eye[0], p.pos[2] - eye[2]);
+        (dx.atan2(dz), dx.hypot(dz).max(0.2))
+    };
+    let (a0, r0) = polar(&main.place);
+    let wrap = |x: f32| {
+        (x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    };
+    let rects = screens
+        .iter()
+        .map(|s| {
+            let (a, d) = polar(&s.place);
+            let k = r0 / d; // as if it were at the main screen's distance
+            proto::ScreenRect {
+                display: s.info.id,
+                cx: wrap(a0 - a) * r0, // to your right = positive
+                cy: (s.place.pos[1] - eye[1]) * k,
+                w: s.place.width_m * k,
+                h: s.height_m() * k,
+            }
+        })
+        .collect();
+    let _ = ctl.send(ClientMsg::Arrangement(rects));
+}
+
 fn show(
     events: Receiver<NetEvent>,
     ctl: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
@@ -989,6 +1083,10 @@ fn show(
                             screens.push(Screen::new(&vr, &gpu, d, key, place)?);
                         }
                         add_anchor = None;
+                        for s in &screens {
+                            vr.set_alpha(s.overlay, layouts.opacity);
+                        }
+                        send_arrangement(&screens, &vr, &ctl);
                     }
                     NetEvent::Frame(f) => {
                         if let Some(s) = screens.iter_mut().find(|s| s.info.id == f.hdr.display)
@@ -1085,6 +1183,18 @@ fn show(
                         portrait,
                     });
                 }
+                if action == Action::Ghost {
+                    let next = OPACITY_STEPS
+                        .iter()
+                        .position(|o| (o - layouts.opacity).abs() < 0.01)
+                        .map_or(0, |k| (k + 1) % OPACITY_STEPS.len());
+                    layouts.opacity = OPACITY_STEPS[next];
+                    info!("screens {:.0}% solid", layouts.opacity * 100.0);
+                    for s in &screens {
+                        vr.set_alpha(s.overlay, layouts.opacity);
+                    }
+                    dirty_since.get_or_insert(Instant::now());
+                }
                 if action == Action::RemoveDisplay {
                     info!("removing {:?}", screens[i].info.name);
                     let _ = ctl.send(ClientMsg::RemoveDisplay {
@@ -1102,6 +1212,7 @@ fn show(
             let arranging = group.is_some() || screens.iter().any(|s| s.drag.is_some());
             for s in screens.iter_mut() {
                 s.show_badge(&vr, arranging);
+                s.update_bar(&vr, arranging);
             }
             if let Some(g) = &mut group
                 && let Some(c) = vr.device_pose(g.device)
@@ -1155,6 +1266,8 @@ fn show(
             if dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
                 layouts.save();
                 dirty_since = None;
+                // the screens moved: arrange the Mac's displays the same way
+                send_arrangement(&screens, &vr, &ctl);
             }
             if stat_t.elapsed() >= Duration::from_secs(10) && !screens.is_empty() {
                 info!(

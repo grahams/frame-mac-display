@@ -202,6 +202,10 @@ impl Vr {
         call!(self.overlay, DestroyOverlay(h));
     }
 
+    pub fn set_alpha(&self, h: OverlayHandle, alpha: f32) {
+        call!(self.overlay, SetOverlayAlpha(h, alpha));
+    }
+
     pub fn set_width(&self, h: OverlayHandle, meters: f32) -> Result<()> {
         overlay_err(
             call!(self.overlay, SetOverlayWidthInMeters(h, meters)),

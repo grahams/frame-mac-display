@@ -340,7 +340,7 @@ pub fn default_placements(
     out
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 pub struct Layouts {
     /// "Mac name/display name" → placement.
     pub screens: HashMap<String, Placement>,
@@ -351,6 +351,13 @@ pub struct Layouts {
     /// Older files are in SteamVR's standing space and are converted once.
     #[serde(default)]
     pub space: String,
+    /// How solid the screens are: 1 = opaque; lower lets the room show through.
+    #[serde(default = "opaque")]
+    pub opacity: f32,
+}
+
+fn opaque() -> f32 {
+    1.0
 }
 
 pub fn config_dir() -> PathBuf {
@@ -359,6 +366,17 @@ pub fn config_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| "/tmp".into());
     base.join("frame-mac-display")
+}
+
+impl Default for Layouts {
+    fn default() -> Self {
+        Layouts {
+            screens: HashMap::new(),
+            last_host: None,
+            space: "room".into(),
+            opacity: 1.0,
+        }
+    }
 }
 
 impl Layouts {

@@ -2,6 +2,8 @@
 //! Steam Frame headset. A menu bar app; the streaming host runs on a background thread.
 
 #[cfg(target_os = "macos")]
+mod arrange;
+#[cfg(target_os = "macos")]
 mod capture;
 #[cfg(target_os = "macos")]
 mod encode;

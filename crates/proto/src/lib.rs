@@ -43,7 +43,18 @@ pub struct DisplayInfo {
     pub codec: Codec,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+/// A screen as seen from where you sit, unrolled onto a flat wall: centre and size in metres,
+/// x to the right, y up. Only relative positions matter.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ScreenRect {
+    pub display: DisplayId,
+    pub cx: f32,
+    pub cy: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct VirtualDisplayRequest {
     pub name: String,
     pub width: u32,
@@ -118,6 +129,9 @@ pub enum ClientMsg {
         display: DisplayId,
         portrait: bool,
     },
+    /// Where the screens are around you, so the Mac arranges its displays the same way and the
+    /// mouse crosses from one to the next where they meet in VR.
+    Arrangement(Vec<ScreenRect>),
 }
 
 /// Messages from the Mac (host) to the Frame (client).

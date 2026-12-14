@@ -435,6 +435,10 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                             app.update_settings(|s| s.set_portrait(slot, portrait));
                         }
                     }
+                    ClientMsg::Arrangement(rects) => {
+                        let cg_of = |d: u32| streams.get(d as usize).map(|s| s.cg_id);
+                        crate::arrange::apply(&rects, cg_of);
+                    }
                     other => info!("client: {other:?} (not handled yet)"),
                 }
             }
