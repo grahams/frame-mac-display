@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "frame", "mac"]
+members = ["crates/proto", "crates/net", "frame", "mac"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,8 @@ postcard = { version = "1", features = ["use-std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 proto = { path = "crates/proto" }
+net = { path = "crates/net" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 
 [profile.release]
 debug = 1

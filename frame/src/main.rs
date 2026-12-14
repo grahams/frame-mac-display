@@ -1,6 +1,8 @@
 //! frame-display: the Steam Frame side of Frame Mac Display.
 
 #[cfg(target_os = "linux")]
+mod client;
+#[cfg(target_os = "linux")]
 mod codec;
 #[cfg(target_os = "linux")]
 mod gpu;
@@ -25,9 +27,11 @@ fn main() -> Result<()> {
         Some("selftest") => selftest::run(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("play") => play::run(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("connect") => client::run(&args[1..]),
         _ => {
             eprintln!(
-                "frame-display {}\n\nUsage:\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).",
+                "frame-display {}\n\nUsage:\n  frame-display connect MAC_IP [--width-m M] [--dist M] [--seconds N]\n      Show the Mac's main display (run frame-display-mac on the Mac first).\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
