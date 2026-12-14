@@ -10,6 +10,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libclang-dev linux-libc-dev
+      # v4l2r needs newer V4L2 headers than Ubuntu 24.04 ships: use the Frame's (SteamOS) copies.
+      - run: sudo cp frame/v4l2-headers/*.h /usr/include/linux/
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
