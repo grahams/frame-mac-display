@@ -1,0 +1,17 @@
+[package]
+name = "frame-display-mac"
+description = "Mac host: virtual displays, capture and encode, streamed to the Steam Frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+proto.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"

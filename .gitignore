@@ -1,0 +1,4 @@
+/target
+*.hevc
+*.h265
+/dist

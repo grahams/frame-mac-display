@@ -1,0 +1,17 @@
+[package]
+name = "frame-display"
+description = "Steam Frame client: shows Mac displays as SteamVR overlays"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+proto.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+v4l2r = "0.0.9"

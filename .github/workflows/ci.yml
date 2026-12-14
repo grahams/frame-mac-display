@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  frame:
+    name: Frame client (linux arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev linux-libc-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy -p frame-display -p proto -- -D warnings
+      - run: cargo test -p proto -p frame-display
+      - run: cargo build --release -p frame-display
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-display-linux-arm64
+          path: target/release/frame-display
+
+  mac:
+    name: Mac host (macOS universal)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo clippy -p frame-display-mac -p proto -- -D warnings
+      - run: cargo test -p proto
+      - run: cargo build --release -p frame-display-mac --target aarch64-apple-darwin

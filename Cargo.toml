@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/proto", "frame", "mac"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/roylet/frame-mac-display"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+proto = { path = "crates/proto" }
+
+[profile.release]
+debug = 1
+lto = "thin"
