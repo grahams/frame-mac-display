@@ -1777,7 +1777,7 @@ fn show(
     let mut menu = Menu::new(&vr, Menu::default_place(vr.hmd_pose().as_ref()))?;
     let mut menu_placed = vr.hmd_pose().is_some();
     // Peek zones: built for the active session (rebuilt when it changes).
-    let room_view = RoomView::start();
+    let mut room_view = RoomView::start();
     let mut windows = crate::window::Windows::new();
     let mut zones: Vec<Zone> = Vec::new();
     let mut zones_for: Option<Option<usize>> = None;
@@ -2201,7 +2201,12 @@ fn show(
             let mut remove_zone = None;
             for (i, z) in zones.iter_mut().enumerate() {
                 z.set_shown(&vr, layouts.peek);
-                z.set_outline(&vr, layouts.zone_outlines);
+                // the faint outline: Room View peeks only, while Room View is on (camera
+                // windows have no borders); pointing at a zone always brings it up
+                z.set_outline(
+                    &vr,
+                    layouts.zone_peek && layouts.zone_outlines && room_view.is_on(),
+                );
                 if !layouts.peek {
                     continue;
                 }
@@ -2229,8 +2234,11 @@ fn show(
                 info!("peek zone removed ({} left)", layouts.zones.len());
                 dirty_since.get_or_insert(Instant::now());
             }
+            room_view.watch(
+                layouts.peek && layouts.zone_peek && layouts.zone_outlines && !zones.is_empty(),
+            );
             // Window zones: the camera's picture in each.
-            if layouts.peek && layouts.zone_windows && !zones.is_empty() {
+            if layouts.peek && !layouts.zone_peek && !zones.is_empty() {
                 windows.update(&vr, &gpu, &mut zones);
             } else {
                 windows.stop(&vr, &gpu, &mut zones);
@@ -2239,7 +2247,7 @@ fn show(
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
             let looking = layouts.peek
-                && !layouts.zone_windows
+                && layouts.zone_peek
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
                     let (eye, dir) = peek::gaze(&h);
@@ -2307,10 +2315,10 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
                     MenuEvent::Tap(Hit::ZoneModeToggle) => {
-                        layouts.zone_windows = !layouts.zone_windows;
+                        layouts.zone_peek = !layouts.zone_peek;
                         info!(
                             "zones show {}",
-                            if layouts.zone_windows {
+                            if !layouts.zone_peek {
                                 "the camera"
                             } else {
                                 "Room View"
@@ -2569,7 +2577,7 @@ fn show(
                 zones: layouts.zones.len(),
                 peek_problem: room_view.problem(),
                 zone_outlines: layouts.zone_outlines,
-                zone_windows: layouts.zone_windows,
+                zone_windows: !layouts.zone_peek,
                 window_problem: windows.problem(),
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),

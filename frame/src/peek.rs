@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
-use crate::art::{self, Chip, INK, LAVENDER, Seg, WHITE};
-use crate::layout::{self, Mat3, Placement};
+use crate::art::{self, Chip, INK, LAVENDER, Seg};
+use crate::layout::{self, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
 // ---------------------------------------------------------------------------------------------
@@ -258,6 +258,8 @@ enum Cmd {
     Peek,
     /// Looking away: Room View off again, if a peek turned it on.
     Unpeek,
+    /// Keep checking whether Room View is on (once a second), or stop checking.
+    Watch(bool),
     Quit,
 }
 
@@ -266,6 +268,9 @@ pub struct RoomView {
     tx: Sender<Cmd>,
     /// The last problem reaching the button (shown in the menu), cleared when it works again.
     pub problem: Arc<Mutex<Option<String>>>,
+    /// Room View is on, as last seen (watched, or switched by a peek).
+    on: Arc<std::sync::atomic::AtomicBool>,
+    watching: bool,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -274,14 +279,30 @@ impl RoomView {
         let (tx, rx) = mpsc::channel();
         let problem = Arc::new(Mutex::new(None));
         let p = problem.clone();
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let o = on.clone();
         let thread = std::thread::Builder::new()
             .name("room-view".into())
-            .spawn(move || room_view_thread(rx, p))
+            .spawn(move || room_view_thread(rx, p, o))
             .ok();
         RoomView {
             tx,
             problem,
+            on,
+            watching: false,
             thread,
+        }
+    }
+
+    /// Whether Room View is on (kept up to date only while watching).
+    pub fn is_on(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn watch(&mut self, on: bool) {
+        if on != self.watching {
+            self.watching = on;
+            let _ = self.tx.send(Cmd::Watch(on));
         }
     }
 
@@ -313,7 +334,13 @@ impl RoomView {
     }
 }
 
-fn room_view_thread(rx: Receiver<Cmd>, problem: Arc<Mutex<Option<String>>>) {
+fn room_view_thread(
+    rx: Receiver<Cmd>,
+    problem: Arc<Mutex<Option<String>>>,
+    on: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let set_on = |v: bool| on.store(v, std::sync::atomic::Ordering::Relaxed);
+    let mut watching = false;
     let mut bar: Option<Bar> = None;
     // Room View was off and a peek turned it on: looking away turns it off again.
     let mut turned_on = false;
@@ -357,10 +384,22 @@ fn room_view_thread(rx: Receiver<Cmd>, problem: Arc<Mutex<Option<String>>>) {
         }
         None
     };
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(c) => c,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if watching && let Some(state) = run(&mut bar, "get()") {
+                    set_on(state == "on");
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match cmd {
+            Cmd::Watch(w) => watching = w,
             Cmd::Peek => {
                 if let Some(was) = run(&mut bar, "set(true)") {
+                    set_on(true);
                     turned_on |= was == "off";
                     if was == "off" {
                         info!("peek: Room View on");
@@ -372,6 +411,7 @@ fn room_view_thread(rx: Receiver<Cmd>, problem: Arc<Mutex<Option<String>>>) {
             Cmd::Unpeek => {
                 if turned_on && run(&mut bar, "set(false)").is_some() {
                     turned_on = false;
+                    set_on(false);
                     info!("peek: Room View off");
                 }
             }
@@ -501,25 +541,14 @@ pub fn new_zone(hmd: Option<&sys::HmdMatrix34_t>, others: usize) -> Placement {
         [eye[0] + a.sin() * d, eye[1] - drop, eye[2] + a.cos() * d],
         0.45,
     );
-    p.aspect = SHAPES[0];
+    p.aspect = NEW_SHAPE;
     p.face(eye);
     p.pitch = -(drop / d).atan(); // tilted back, face up towards you
     p
 }
 
-/// The shapes the shape button steps through (width / height): keyboard, mouse pad, square.
-pub const SHAPES: [f32; 3] = [2.6, 1.5, 1.0];
-
-/// The next standard shape after `aspect`, keeping the zone's area about the same.
-pub fn next_shape(p: &mut Placement) {
-    let i = SHAPES
-        .iter()
-        .position(|&s| (s - p.aspect).abs() < 0.01)
-        .map_or(0, |i| (i + 1) % SHAPES.len());
-    let area = p.width_m * p.height_m();
-    p.aspect = SHAPES[i];
-    p.width_m = (area * p.aspect).sqrt().clamp(ZONE_MIN_W, ZONE_MAX_W);
-}
+/// A new zone's shape (width / height): about a keyboard's. Pull its edges to change it.
+pub const NEW_SHAPE: f32 = 2.6;
 
 pub const ZONE_MIN_W: f32 = 0.12;
 pub const ZONE_MAX_W: f32 = 1.6;
@@ -529,14 +558,22 @@ pub const ZONE_MAX_W: f32 = 1.6;
 
 /// The outline image's width in pixels (its height follows the zone's shape).
 const FRAME_PX: u32 = 512;
-const BAR_PX: (u32, u32) = (536, 72);
+const BAR_PX: (u32, u32) = (272, 72);
 /// Same scale as the screens' bars.
 const BAR_W_M: f32 = 0.575 * BAR_PX.0 as f32 / 1176.0;
-const B_MINUS: (f32, f32) = (0.0, 84.0);
-const B_PLUS: (f32, f32) = (92.0, 176.0);
-const B_GRIP: (f32, f32) = (188.0, 340.0);
-const B_SHAPE: (f32, f32) = (352.0, 436.0);
-const B_REMOVE: (f32, f32) = (444.0, 528.0);
+const B_TILT: (f32, f32) = (0.0, 172.0);
+const B_REMOVE: (f32, f32) = (184.0, 268.0);
+/// Grabbing this close to an edge (a fraction of the zone's smaller side, within limits)
+/// resizes from that edge; elsewhere it moves the zone.
+const EDGE_FRAC: f32 = 0.18;
+const EDGE_MIN_M: f32 = 0.02;
+const EDGE_MAX_M: f32 = 0.06;
+const ZONE_MIN_H: f32 = 0.06;
+const ZONE_MAX_H: f32 = 1.2;
+/// Thumbstick on the tilt button: radians per event at full deflection.
+const STICK_TILT: f32 = 0.02;
+/// While resizing, the outline is drawn again at most this often (uploads are rationed).
+const RESIZE_REDRAW: Duration = Duration::from_millis(400);
 /// The thin outline's opacity while you're not working on the zone: hardly there.
 const FAINT_ALPHA: f32 = 0.12;
 /// How long a zone stays solid after the laser leaves it (time to reach its bar).
@@ -612,7 +649,7 @@ fn frame_version(aspect: f32, thin: bool) -> (Vec<u8>, u32) {
     (img, h)
 }
 
-/// A zone's bar: [ − ][ + ][ grip ][ shape ][ × ]. `armed`: × shows a check (tap again).
+/// A zone's bar: [ tilt ][ × ]. `armed`: × shows a check (tap again).
 pub fn bar_image(armed: bool) -> Vec<u8> {
     let shadow = 6.0;
     let (top, bot) = (2.0, BAR_PX.1 as f32 - shadow - 2.0);
@@ -624,31 +661,25 @@ pub fn bar_image(armed: bool) -> Vec<u8> {
     } else {
         [255.0, 179.0, 209.0]
     };
-    let chips = [
-        chip(B_MINUS, 14.0, WHITE),
-        chip(B_PLUS, 14.0, WHITE),
-        chip(B_GRIP, 32.0, LAVENDER),
-        chip(B_SHAPE, 14.0, [170.0, 232.0, 226.0]),
-        chip(B_REMOVE, 14.0, pink),
-    ];
+    let chips = [chip(B_TILT, 32.0, LAVENDER), chip(B_REMOVE, 14.0, pink)];
     let mid = |(a, b): (f32, f32)| (a + b) / 2.0;
     let mut segs: Vec<Seg> = Vec::new();
-    let (m, p) = (mid(B_MINUS), mid(B_PLUS));
-    segs.push((m - 13.0, cy, m + 13.0, cy, 4.0));
-    segs.push((p - 13.0, cy, p + 13.0, cy, 4.0));
-    segs.push((p, cy - 13.0, p, cy + 13.0, 4.0));
-    for i in 0..3 {
-        let x = mid(B_GRIP) + (i as f32 - 1.0) * 16.0;
-        segs.push((x, cy - 10.0, x, cy + 10.0, 3.0));
-    }
-    // shape: a wide box with a narrower one inside it
-    let s = mid(B_SHAPE);
-    for (hw, hh) in [(22.0f32, 10.0f32), (9.0, 9.0)] {
-        let (x0, x1, y0, y1) = (s - hw, s + hw, cy - hh, cy + hh);
-        segs.push((x0, y0, x1, y0, 2.5));
-        segs.push((x1, y0, x1, y1, 2.5));
-        segs.push((x1, y1, x0, y1, 2.5));
-        segs.push((x0, y1, x0, y0, 2.5));
+    // tilt: a level line, a tilted one from the same corner, and an arc between them
+    let (ox, oy) = (mid(B_TILT) - 34.0, cy + 14.0);
+    let (len, ang) = (62.0f32, 0.55f32);
+    segs.push((ox, oy, ox + len, oy, 3.5));
+    segs.push((ox, oy, ox + len * ang.cos(), oy - len * ang.sin(), 3.5));
+    let rad = 36.0;
+    let n = 6;
+    for i in 0..n {
+        let (a0, a1) = (ang * i as f32 / n as f32, ang * (i + 1) as f32 / n as f32);
+        segs.push((
+            ox + rad * a0.cos(),
+            oy - rad * a0.sin(),
+            ox + rad * a1.cos(),
+            oy - rad * a1.sin(),
+            2.5,
+        ));
     }
     let x = mid(B_REMOVE);
     if armed {
@@ -661,10 +692,97 @@ pub fn bar_image(armed: bool) -> Vec<u8> {
     art::paint(BAR_PX.0, BAR_PX.1, &chips, &segs, shadow, 4.5)
 }
 
-struct ZoneDrag {
-    device: u32,
-    rot: Mat3,
-    offset: [f32; 3],
+/// The zone's edges in its own plane (metres from its centre): left, right, bottom, top.
+type Rect = [f32; 4];
+
+/// What the trigger is doing to a zone.
+enum Grab {
+    /// Sliding it in its own plane under the laser (its tilt never changes); the thumbstick
+    /// meanwhile lifts it off or lowers it onto that plane.
+    Move {
+        device: u32,
+        hit0: [f32; 3],
+        pos0: [f32; 3],
+        lift: f32,
+    },
+    /// Pulling some of its edges (the others stay where they are).
+    Resize {
+        device: u32,
+        hit0: [f32; 3],
+        pos0: [f32; 3],
+        rect0: Rect,
+        edges: [bool; 4],
+    },
+    /// Tilting it with the hand: it turns about its centre as the controller pitches.
+    Tilt {
+        device: u32,
+        hand0: f32,
+        pitch0: f32,
+    },
+}
+
+impl Grab {
+    fn device(&self) -> u32 {
+        match self {
+            Grab::Move { device, .. } | Grab::Resize { device, .. } | Grab::Tilt { device, .. } => {
+                *device
+            }
+        }
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Where a controller's pointing ray meets the plane through `point` with normal `n`.
+fn ray_hits_plane(c: &sys::HmdMatrix34_t, point: [f32; 3], n: [f32; 3]) -> Option<[f32; 3]> {
+    let m = c.m;
+    let o = [m[0][3], m[1][3], m[2][3]];
+    let d = [-m[0][2], -m[1][2], -m[2][2]];
+    let den = dot(d, n);
+    if den.abs() < 0.05 {
+        return None; // nearly along the plane: the hit would fly off
+    }
+    let t = dot([0, 1, 2].map(|i| point[i] - o[i]), n) / den;
+    (0.0..4.0)
+        .contains(&t)
+        .then(|| [0, 1, 2].map(|i| o[i] + d[i] * t))
+}
+
+/// The controller's pitch: how far its pointing direction is above level (radians).
+fn hand_pitch(c: &sys::HmdMatrix34_t) -> f32 {
+    (-c.m[1][2]).clamp(-1.0, 1.0).asin()
+}
+
+/// Which edges a grab at (u, v) (metres from the centre, v up) takes, for a zone this size.
+pub fn edges_at(u: f32, v: f32, w: f32, h: f32) -> [bool; 4] {
+    let band = (EDGE_FRAC * w.min(h)).clamp(EDGE_MIN_M, EDGE_MAX_M);
+    [
+        u < -w / 2.0 + band,
+        u > w / 2.0 - band,
+        v < -h / 2.0 + band,
+        v > h / 2.0 - band,
+    ]
+}
+
+/// The rectangle after pulling `edges` by (du, dv), kept within the size limits by stopping
+/// the edges that move.
+pub fn pull(rect: Rect, edges: [bool; 4], du: f32, dv: f32) -> Rect {
+    let [mut l, mut r, mut b, mut t] = rect;
+    if edges[0] {
+        l = (l + du).clamp(r - ZONE_MAX_W, r - ZONE_MIN_W);
+    }
+    if edges[1] {
+        r = (r + du).clamp(l + ZONE_MIN_W, l + ZONE_MAX_W);
+    }
+    if edges[2] {
+        b = (b + dv).clamp(t - ZONE_MAX_H, t - ZONE_MIN_H);
+    }
+    if edges[3] {
+        t = (t + dv).clamp(b + ZONE_MIN_H, b + ZONE_MAX_H);
+    }
+    [l, r, b, t]
 }
 
 /// What happened to a zone this frame.
@@ -684,7 +802,12 @@ pub struct Zone {
     /// Window mode: the camera's picture of the spot, under the outline (window.rs).
     video: OverlayHandle,
     video_shown: bool,
-    drag: Option<ZoneDrag>,
+    drag: Option<Grab>,
+    /// Where the laser last was on the bar (x, pixels), for the thumbstick on tilt.
+    bar_x: f32,
+    /// The aspect the outline was drawn for, and when (redrawn sparingly while resizing).
+    drawn_aspect: f32,
+    drawn_at: Instant,
     remove_armed: Option<Instant>,
     /// When the laser was last on the zone or its bar: it's solid (with its bar) until a
     /// moment after, otherwise a thin faded outline.
@@ -726,6 +849,9 @@ impl Zone {
             video,
             video_shown: false,
             drag: None,
+            bar_x: -1.0,
+            drawn_aspect: 0.0,
+            drawn_at: Instant::now(),
             remove_armed: None,
             last_hover: Instant::now() - Duration::from_secs(10),
             solid: None,
@@ -739,6 +865,8 @@ impl Zone {
     }
 
     fn redraw_frame(&mut self, vr: &Vr) {
+        self.drawn_aspect = self.place.aspect;
+        self.drawn_at = Instant::now();
         let (mut img, h) = frame_image(self.place.aspect);
         let _ = vr.set_raw_once(self.frame, &mut img, FRAME_PX, h * 2);
         if h != self.frame_h {
@@ -837,19 +965,62 @@ impl Zone {
         vr.is_hover_target(self.bar) || vr.is_hover_target(self.frame)
     }
 
-    fn start_drag(&mut self, vr: &Vr, dev: u32) {
-        if let Some(c) = vr.device_pose(dev) {
-            let rc = layout::rotation_of(&c);
-            let cm = c.m;
-            let rel = [0, 1, 2].map(|i| self.place.pos[i] - cm[i][3]);
-            let offset = [0, 1, 2].map(|i| (0..3).map(|r| cm[r][i] * rel[r]).sum());
-            let rot = layout::mat_mul(&layout::transpose(&rc), &self.place.rotation());
-            self.drag = Some(ZoneDrag {
+    /// The zone's axes: across (+x), up its face (+y), and out of its face (normal).
+    fn axes(&self) -> [[f32; 3]; 3] {
+        let r = self.place.rotation();
+        [0, 1, 2].map(|j| [r[0][j], r[1][j], r[2][j]])
+    }
+
+    fn rect(&self) -> Rect {
+        let (w, h) = (self.place.width_m, self.place.height_m());
+        [-w / 2.0, w / 2.0, -h / 2.0, h / 2.0]
+    }
+
+    /// The trigger went down on the zone at (x, y_from_bottom) in its mouse pixels.
+    fn grab(&mut self, vr: &Vr, dev: u32, x: f32, y_up: f32) {
+        let Some(c) = vr.device_pose(dev) else {
+            return;
+        };
+        let [_, _, n] = self.axes();
+        let pos0 = self.place.pos;
+        let hit0 = ray_hits_plane(&c, pos0, n).unwrap_or(pos0);
+        let (w, h) = (self.place.width_m, self.place.height_m());
+        let frame_h = self.frame_h.max(1) as f32;
+        let u = (x / FRAME_PX as f32 - 0.5) * w;
+        let v = (y_up / frame_h - 0.5) * h;
+        let edges = edges_at(u, v, w, h);
+        self.drag = Some(if edges.iter().any(|&e| e) {
+            Grab::Resize {
                 device: dev,
-                rot,
-                offset,
+                hit0,
+                pos0,
+                rect0: self.rect(),
+                edges,
+            }
+        } else {
+            Grab::Move {
+                device: dev,
+                hit0,
+                pos0,
+                lift: 0.0,
+            }
+        });
+    }
+
+    fn start_tilt(&mut self, vr: &Vr, dev: u32) {
+        if let Some(c) = vr.device_pose(dev) {
+            self.drag = Some(Grab::Tilt {
+                device: dev,
+                hand0: hand_pitch(&c),
+                pitch0: self.place.pitch,
             });
         }
+    }
+
+    fn set_pitch(&mut self, vr: &Vr, pitch: f32) {
+        let lim = std::f32::consts::FRAC_PI_2;
+        self.place.pitch = pitch.clamp(-lim, lim);
+        self.apply(vr);
     }
 
     /// Thumbstick: slide the zone in its own plane (left/right across it, up/down along it:
@@ -862,11 +1033,73 @@ impl Zone {
         self.apply(vr);
     }
 
-    /// Laser input on the zone and its bar, carrying it while held, and solid or faint.
+    /// The grab in progress, followed: moving, resizing or tilting.
+    fn follow(&mut self, vr: &Vr) {
+        let Some(dev) = self.drag.as_ref().map(Grab::device) else {
+            return;
+        };
+        let Some(c) = vr.device_pose(dev) else {
+            return;
+        };
+        let [ax, ay, n] = self.axes();
+        match self.drag.as_ref().unwrap() {
+            Grab::Move {
+                hit0, pos0, lift, ..
+            } => {
+                let plane = [0, 1, 2].map(|i| pos0[i] + n[i] * lift);
+                if let Some(hit) = ray_hits_plane(&c, plane, n) {
+                    let lifted = [0, 1, 2].map(|i| hit0[i] + n[i] * lift);
+                    self.place.pos = [0, 1, 2].map(|i| plane[i] + hit[i] - lifted[i]);
+                    self.apply(vr);
+                }
+            }
+            Grab::Resize {
+                hit0,
+                pos0,
+                rect0,
+                edges,
+                ..
+            } => {
+                if let Some(hit) = ray_hits_plane(&c, *pos0, n) {
+                    let d = [0, 1, 2].map(|i| hit[i] - hit0[i]);
+                    let [l, r, b, t] = pull(*rect0, *edges, dot(d, ax), dot(d, ay));
+                    let (cu, cv) = ((l + r) / 2.0, (b + t) / 2.0);
+                    self.place.pos = [0, 1, 2].map(|i| pos0[i] + ax[i] * cu + ay[i] * cv);
+                    self.place.width_m = r - l;
+                    self.place.aspect = (r - l) / (t - b);
+                    if self.drawn_at.elapsed() >= RESIZE_REDRAW
+                        && (self.place.aspect - self.drawn_aspect).abs() > 0.01
+                    {
+                        self.redraw_frame(vr);
+                    }
+                    self.apply(vr);
+                }
+            }
+            Grab::Tilt { hand0, pitch0, .. } => {
+                // the zone's face turns up as the hand's front does
+                let p = pitch0 - (hand_pitch(&c) - hand0);
+                self.set_pitch(vr, p);
+            }
+        }
+    }
+
+    /// The trigger came up: the grab ends (and the outline fits the new shape).
+    fn release(&mut self, vr: &Vr) -> bool {
+        if self.drag.take().is_none() {
+            return false;
+        }
+        if (self.place.aspect - self.drawn_aspect).abs() > 1e-4 {
+            self.redraw_frame(vr);
+            self.apply(vr);
+        }
+        true
+    }
+
+    /// Laser input on the zone and its bar, the grab in progress, and solid or faint.
     pub fn handle(&mut self, vr: &Vr, _dt: f32) -> ZoneAction {
         let mut action = ZoneAction::None;
-        // the zone itself: pointing at it shows it solid; holding the trigger on it moves it;
-        // the thumbstick slides it
+        // the zone itself: pointing at it shows it solid; holding the trigger on it moves it
+        // (near an edge: resizes it); the thumbstick slides it, or while held lifts it
         while let Some(ev) = vr.poll_overlay_event(self.frame) {
             let t = ev.eventType;
             if matches!(
@@ -879,14 +1112,17 @@ impl Zone {
                 self.last_hover = Instant::now();
             }
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
-                self.start_drag(vr, ev.trackedDeviceIndex);
-            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
-                && self.drag.take().is_some()
-            {
-                action = action.max(ZoneAction::Changed);
+                let m = unsafe { ev.data.mouse };
+                self.grab(vr, ev.trackedDeviceIndex, m.x, m.y);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp {
+                if self.release(vr) {
+                    action = action.max(ZoneAction::Changed);
+                }
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 let s = unsafe { ev.data.scroll };
-                if s.xdelta != 0.0 || s.ydelta != 0.0 {
+                if let Some(Grab::Move { lift, .. }) = self.drag.as_mut() {
+                    *lift += s.ydelta * STICK_MOVE_M;
+                } else if self.drag.is_none() && (s.xdelta != 0.0 || s.ydelta != 0.0) {
                     self.stick_move(vr, s.xdelta, s.ydelta);
                     action = action.max(ZoneAction::Changed);
                 }
@@ -904,38 +1140,38 @@ impl Zone {
             ) {
                 self.last_hover = Instant::now();
             }
+            if t == sys::EVREventType_EVREventType_VREvent_MouseMove
+                || t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown
+            {
+                self.bar_x = unsafe { ev.data.mouse }.x;
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseLeave {
+                self.bar_x = -1.0;
+            }
+            let within = |x: f32, (x0, x1): (f32, f32)| x >= x0 - 4.0 && x <= x1 + 4.0;
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
-                let x = unsafe { ev.data.mouse }.x;
-                let within = |(x0, x1): (f32, f32)| x >= x0 - 4.0 && x <= x1 + 4.0;
-                if within(B_MINUS) || within(B_PLUS) {
-                    let k = if within(B_PLUS) { 1.15 } else { 1.0 / 1.15 };
-                    self.place.width_m = (self.place.width_m * k).clamp(ZONE_MIN_W, ZONE_MAX_W);
-                    self.apply(vr);
-                    action = action.max(ZoneAction::Changed);
-                } else if within(B_SHAPE) {
-                    next_shape(&mut self.place);
-                    self.redraw_frame(vr);
-                    self.apply(vr);
-                    action = action.max(ZoneAction::Changed);
-                } else if within(B_REMOVE) {
+                let x = self.bar_x;
+                if within(x, B_REMOVE) {
                     if self.remove_armed.is_some_and(|t| t > Instant::now()) {
                         action = action.max(ZoneAction::Remove);
                     } else {
                         self.remove_armed = Some(Instant::now() + REMOVE_CONFIRM);
                         let _ = vr.set_raw_once(self.bar, &mut bar_image(true), BAR_PX.0, BAR_PX.1);
                     }
-                } else if within(B_GRIP) {
-                    self.start_drag(vr, ev.trackedDeviceIndex);
+                } else if within(x, B_TILT) {
+                    self.start_tilt(vr, ev.trackedDeviceIndex);
                 }
-            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
-                && self.drag.take().is_some()
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp {
+                if self.release(vr) {
+                    action = action.max(ZoneAction::Changed);
+                }
+            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth
+                && self.drag.is_none()
+                && within(self.bar_x, B_TILT)
             {
-                action = action.max(ZoneAction::Changed);
-            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
-                // thumbstick on the bar: moves the zone too (size is − / +)
+                // thumbstick on tilt: up leans the zone's top away (its face turns up)
                 let s = unsafe { ev.data.scroll };
-                if s.xdelta != 0.0 || s.ydelta != 0.0 {
-                    self.stick_move(vr, s.xdelta, s.ydelta);
+                if s.ydelta != 0.0 {
+                    self.set_pitch(vr, self.place.pitch - s.ydelta * STICK_TILT);
                     action = action.max(ZoneAction::Changed);
                 }
             }
@@ -944,17 +1180,7 @@ impl Zone {
             self.remove_armed = None;
             let _ = vr.set_raw_once(self.bar, &mut bar_image(false), BAR_PX.0, BAR_PX.1);
         }
-        if let Some(d) = &self.drag
-            && let Some(c) = vr.device_pose(d.device)
-        {
-            // carried like it's held: it turns and tilts with the controller (no roll)
-            let r = layout::mat_mul(&layout::rotation_of(&c), &d.rot);
-            let cm = c.m;
-            self.place.pos =
-                [0, 1, 2].map(|r| cm[r][3] + (0..3).map(|i| cm[r][i] * d.offset[i]).sum::<f32>());
-            self.place.set_rotation(&r);
-            self.apply(vr);
-        }
+        self.follow(vr);
         let solid = self.drag.is_some()
             || self.remove_armed.is_some()
             || self.last_hover.elapsed() < EDIT_LINGER;
@@ -1039,17 +1265,27 @@ mod tests {
     }
 
     #[test]
-    fn shapes_cycle_and_keep_the_area() {
-        let mut p = new_zone(None, 0);
-        let area = p.width_m * p.height_m();
-        for _ in 0..SHAPES.len() {
-            next_shape(&mut p);
-            assert!((p.width_m * p.height_m() - area).abs() < 0.01);
-        }
-        assert!(
-            (p.aspect - SHAPES[0]).abs() < 1e-6,
-            "back to the first shape"
+    fn grabbing_near_an_edge_takes_that_edge() {
+        let (w, h) = (0.6, 0.2);
+        assert_eq!(edges_at(0.0, 0.0, w, h), [false; 4], "the middle moves it");
+        assert_eq!(edges_at(-0.29, 0.0, w, h), [true, false, false, false]);
+        assert_eq!(
+            edges_at(0.29, 0.09, w, h),
+            [false, true, false, true],
+            "a corner"
         );
+    }
+
+    #[test]
+    fn pulling_an_edge_keeps_the_others_and_the_limits() {
+        let r = [-0.3, 0.3, -0.1, 0.1];
+        let right = pull(r, [false, true, false, false], 0.1, 0.5);
+        assert_eq!(right, [-0.3, 0.4, -0.1, 0.1]);
+        // pushed past the left edge: stops at the minimum width
+        let squashed = pull(r, [false, true, false, false], -1.0, 0.0);
+        assert!((squashed[1] - squashed[0] - ZONE_MIN_W).abs() < 1e-6);
+        let tall = pull(r, [false, false, false, true], 0.0, 5.0);
+        assert!((tall[3] - tall[2] - ZONE_MAX_H).abs() < 1e-6);
     }
 
     #[test]

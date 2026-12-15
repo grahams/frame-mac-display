@@ -653,15 +653,17 @@ fn peek_page(
         v.zone_windows,
         Hit::ZoneModeToggle,
     );
-    row(
-        chips,
-        hits,
-        labels,
-        "Outlines",
-        if v.zone_outlines { "On" } else { "Off" },
-        v.zone_outlines,
-        Hit::OutlinesToggle,
-    );
+    if !v.zone_windows {
+        row(
+            chips,
+            hits,
+            labels,
+            "Outlines",
+            if v.zone_outlines { "On" } else { "Off" },
+            v.zone_outlines,
+            Hit::OutlinesToggle,
+        );
+    }
     row(
         chips,
         hits,
@@ -698,8 +700,13 @@ fn peek_page(
     } else {
         note("Look at it and the room shows (Room View).", GREY);
     }
-    note("Outlines off: point at a zone to find it.", GREY);
-    note("Its bar: size, move, shape, × to remove.", GREY);
+    if v.zone_windows {
+        note("Point at a zone to see its edges.", GREY);
+    } else {
+        note("Outlines show while Room View is on.", GREY);
+    }
+    note("Grab it to move it; pull an edge to resize.", GREY);
+    note("Its bar: tilt (hold, or thumbstick), ×.", GREY);
     if v.zone_windows
         && let Some(p) = &v.window_problem
     {

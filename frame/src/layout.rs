@@ -539,9 +539,10 @@ pub struct Layouts {
     /// Zones show a faint outline when you're not working on them (off: invisible).
     #[serde(default = "yes")]
     pub zone_outlines: bool,
-    /// Zones are live camera windows instead of Room View peeks.
+    /// Zones are Room View peeks (look at one and Room View turns on) instead of live camera
+    /// windows, the default.
     #[serde(default)]
-    pub zone_windows: bool,
+    pub zone_peek: bool,
 }
 
 fn yes() -> bool {
@@ -584,7 +585,7 @@ impl Default for Layouts {
             zones: Vec::new(),
             peek: true,
             zone_outlines: true,
-            zone_windows: false,
+            zone_peek: false,
         }
     }
 }
