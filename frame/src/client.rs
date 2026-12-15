@@ -2198,6 +2198,7 @@ fn show(
             let mut remove_zone = None;
             for (i, z) in zones.iter_mut().enumerate() {
                 z.set_shown(&vr, layouts.peek);
+                z.set_outline(&vr, layouts.zone_outlines);
                 if !layouts.peek {
                     continue;
                 }
@@ -2295,6 +2296,10 @@ fn show(
                         peek_page = false;
                     }
                     MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
+                    MenuEvent::Tap(Hit::OutlinesToggle) => {
+                        layouts.zone_outlines = !layouts.zone_outlines;
+                        dirty_since.get_or_insert(Instant::now());
+                    }
                     MenuEvent::Tap(Hit::PeekToggle) => {
                         layouts.peek = !layouts.peek;
                         info!("peek zones {}", if layouts.peek { "on" } else { "off" });
@@ -2541,6 +2546,7 @@ fn show(
                 peek: layouts.peek,
                 zones: layouts.zones.len(),
                 peek_problem: room_view.problem(),
+                zone_outlines: layouts.zone_outlines,
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host

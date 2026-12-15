@@ -536,6 +536,9 @@ pub struct Layouts {
     /// Peek zones switch Room View when looked at (off: they're hidden and do nothing).
     #[serde(default = "yes")]
     pub peek: bool,
+    /// Zones show a faint outline when you're not working on them (off: invisible).
+    #[serde(default = "yes")]
+    pub zone_outlines: bool,
 }
 
 fn yes() -> bool {
@@ -577,6 +580,7 @@ impl Default for Layouts {
             preset: None,
             zones: Vec::new(),
             peek: true,
+            zone_outlines: true,
         }
     }
 }

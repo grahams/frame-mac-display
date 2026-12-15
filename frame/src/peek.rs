@@ -537,8 +537,8 @@ const B_PLUS: (f32, f32) = (92.0, 176.0);
 const B_GRIP: (f32, f32) = (188.0, 340.0);
 const B_SHAPE: (f32, f32) = (352.0, 436.0);
 const B_REMOVE: (f32, f32) = (444.0, 528.0);
-/// The thin outline's opacity while you're not working on the zone.
-const FAINT_ALPHA: f32 = 0.35;
+/// The thin outline's opacity while you're not working on the zone: hardly there.
+const FAINT_ALPHA: f32 = 0.12;
 /// How long a zone stays solid after the laser leaves it (time to reach its bar).
 const EDIT_LINGER: Duration = Duration::from_millis(1500);
 /// Thumbstick on a zone: metres per frame at full deflection.
@@ -688,6 +688,9 @@ pub struct Zone {
     last_hover: Instant,
     /// Drawn solid (Some(true)) or thin (Some(false)); None: not set up yet.
     solid: Option<bool>,
+    /// The thin outline shows while you're not working on the zone (off: invisible, but
+    /// pointing at it still brings it up).
+    outline: bool,
     frame_h: u32,
     shown: bool,
 }
@@ -714,6 +717,7 @@ impl Zone {
             remove_armed: None,
             last_hover: Instant::now() - Duration::from_secs(10),
             solid: None,
+            outline: true,
             frame_h: 0,
             shown: false,
         };
@@ -746,7 +750,8 @@ impl Zone {
             }
         } else {
             vr.set_texture_bounds(self.frame, 0.0, 0.0, 1.0, 0.5);
-            vr.set_alpha(self.frame, FAINT_ALPHA);
+            // invisible still takes the laser, so pointing at it brings it up
+            vr.set_alpha(self.frame, if self.outline { FAINT_ALPHA } else { 0.0 });
             vr.hide(self.bar);
         }
         self.solid = Some(solid);
@@ -771,6 +776,17 @@ impl Zone {
             self.bar,
             &self.place.bar_transform(self.place.height_m(), bar_h),
         );
+    }
+
+    /// Show the faint outline, or nothing, while you're not working on the zone.
+    pub fn set_outline(&mut self, vr: &Vr, on: bool) {
+        if on != self.outline {
+            self.outline = on;
+            if self.solid == Some(false) {
+                self.solid = None; // set the alpha again
+                self.set_solid(vr, false);
+            }
+        }
     }
 
     pub fn set_shown(&mut self, vr: &Vr, on: bool) {
