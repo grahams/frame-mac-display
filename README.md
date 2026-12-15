@@ -13,8 +13,8 @@ app on the headset (`frame/`), sharing a wire protocol (`crates/proto`).
 
 ## Install
 
-Get both downloads from the [latest release](../../releases/latest). The Mac app and the headset
-app must come from the same release.
+The Mac app comes from the [latest release](../../releases/latest); the headset app installs with
+one command. Keep both on the same release.
 
 ### Mac (macOS 14 or later, Apple Silicon or Intel)
 
@@ -32,17 +32,25 @@ app must come from the same release.
 
 ### Steam Frame
 
-Download `Frame-Display-…-steam-frame-installer.sh` on the headset, open a terminal (Konsole)
-and run it:
+On the headset, open a terminal (**Konsole**, in desktop mode), paste this line and press Enter:
 
 ```bash
-bash ~/Downloads/Frame-Display-v*-steam-frame-installer.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/roylet/frame-mac-display/main/packaging/frame/get.sh)
 ```
 
-At the end it offers to add **Frame Display** to your Steam library (with artwork), so you can
-also start it from there. That restarts Steam, so VR goes away for about a minute. Everything
-goes into your home folder; the system isn't touched. To update, run the newer installer the
-same way. (The `…-steam-frame.tar.gz` download holds the same files, for unpacking by hand.)
+That's it. It downloads the latest release, checks it against GitHub's checksum and installs
+it. Everything goes into your home folder; the system isn't touched. At the end it offers to
+add **Frame Display** to your Steam library (with artwork). That restarts Steam, so VR goes away
+for about a minute.
+
+[`get.sh`](packaging/frame/get.sh) is short: read it first if you like. If you'd rather not run
+a script from the internet, download `Frame-Display-…-steam-frame-installer.sh` from the
+[latest release](../../releases/latest) and run `bash` on it instead.
+
+**Updates:** the app checks for a new release every few hours. When there is one, the menu's
+**Settings** row turns green; open it and tap **Update to …**. The app installs the update and
+restarts by itself (tap **Connect** again afterwards). Update the Mac app from the same release
+too. Running the one-line command again also updates.
 
 **There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts and shows
 its menu. On the Mac, tick **Open at Login** in the menu so its side is always there too. To
@@ -50,9 +58,9 @@ close Frame Display, tap the × next to Connect in its menu. To open it again, o
 menu in front of you while it runs, open the SteamVR dashboard, click **+**, then **Frame
 Display**. It comes back by itself the next time SteamVR starts.
 
-- **Steam library entry later:** run the installer again with `--steam-library`.
-- **Uninstall:** run the installer with `--uninstall`. Add `--purge` to forget the screen
-  layout too. Remove the library entry in Steam (Manage → Remove non-Steam game).
+- **Steam library entry later:** run the command again with `--steam-library` at the end.
+- **Uninstall:** run the command with `--uninstall` at the end (`--uninstall --purge` also
+  forgets the screen layout). Remove the library entry in Steam (Manage → Remove non-Steam game).
 
 ## Security: use it on a network you trust
 
@@ -65,6 +73,9 @@ could also click and type on them. Until pairing exists:
   dorm network).
 - On other networks, use **Turn Off** in the Mac's menu (the Mac then stops advertising itself and
   refuses connections), or quit the app.
+
+The headset app also asks GitHub (api.github.com) for the latest release every few hours, to
+offer updates. Nothing about you or your screens is sent.
 
 Both devices need to be on the same network. For the smoothest picture, connect the Mac by
 Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.

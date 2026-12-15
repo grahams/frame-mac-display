@@ -120,6 +120,8 @@ mkdir -p "$data/steam-art"
 install -m644 "$repo"/packaging/icon/steam/*.png "$data/steam-art/"
 install -m644 "$repo/packaging/frame/steam_shortcut.py" "$data/steam_shortcut.py"
 install -m755 "$repo/packaging/frame/add-to-steam.sh" "$data/add-to-steam.sh"
+# the menu's Update button runs this (latest release, checksum checked)
+install -m755 "$repo/packaging/frame/get.sh" "$data/get.sh"
 
 say "Service (started from the dashboard entry; runs outside Steam)"
 mkdir -p "$unit_dir"

@@ -21,6 +21,8 @@ mod peek;
 #[cfg(target_os = "linux")]
 mod play;
 #[cfg(target_os = "linux")]
+mod update;
+#[cfg(target_os = "linux")]
 mod v4l2;
 #[cfg(target_os = "linux")]
 mod window;

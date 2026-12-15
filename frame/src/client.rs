@@ -1822,6 +1822,7 @@ fn show(
     let mut preset_count = usize::MAX;
     let mut mac_settings: Option<proto::HostSettings> = None;
     let mut autostart = autostart_enabled();
+    let updater = crate::update::Updater::start();
     let mut mac_dark: Option<bool> = None;
     let mut headset_only = false;
     // A session picked in the Mac's menu, handled with the menu's own taps.
@@ -2428,6 +2429,7 @@ fn show(
                         theme_checked = Instant::now() - Duration::from_secs(60);
                         dirty_since.get_or_insert(Instant::now());
                     }
+                    MenuEvent::Tap(Hit::Update) => updater.tapped(),
                     MenuEvent::Tap(Hit::Autostart) => {
                         let on = !autostart.unwrap_or(true);
                         set_autostart(on);
@@ -2569,11 +2571,14 @@ fn show(
                 bat_checked = Instant::now();
                 bat = battery();
             }
+            let update_state = updater.state();
             let view = View {
                 peek_page,
                 peek: layouts.peek,
                 zones: layouts.zones.len(),
                 peek_problem: room_view.problem(),
+                update: update_state.label(),
+                update_ready: matches!(update_state, crate::update::State::Available(_)),
                 zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
                 window_problem: None,
