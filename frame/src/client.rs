@@ -1778,7 +1778,6 @@ fn show(
     let mut menu_placed = vr.hmd_pose().is_some();
     // Peek zones: built for the active session (rebuilt when it changes).
     let mut room_view = RoomView::start();
-    let mut windows = crate::window::Windows::new();
     let mut zones: Vec<Zone> = Vec::new();
     let mut zones_for: Option<Option<usize>> = None;
     let mut zone_serial: u64 = 0;
@@ -1854,9 +1853,7 @@ fn show(
             }
             // Wait briefly for network events, then drain what is queued.
             let mut batch = Vec::new();
-            let idle = screens.is_empty()
-                && !windows.active()
-                && lively.elapsed() > Duration::from_secs(2);
+            let idle = screens.is_empty() && lively.elapsed() > Duration::from_secs(2);
             let wait = Duration::from_millis(if idle { 60 } else { 8 });
             match events.recv_timeout(wait) {
                 Ok(e) => batch.push(e),
@@ -2203,10 +2200,7 @@ fn show(
                 z.set_shown(&vr, layouts.peek);
                 // the faint outline: Room View peeks only, while Room View is on (camera
                 // windows have no borders); pointing at a zone always brings it up
-                z.set_outline(
-                    &vr,
-                    layouts.zone_peek && layouts.zone_outlines && room_view.is_on(),
-                );
+                z.set_outline(&vr, layouts.zone_outlines && room_view.is_on());
                 if !layouts.peek {
                     continue;
                 }
@@ -2234,20 +2228,11 @@ fn show(
                 info!("peek zone removed ({} left)", layouts.zones.len());
                 dirty_since.get_or_insert(Instant::now());
             }
-            room_view.watch(
-                layouts.peek && layouts.zone_peek && layouts.zone_outlines && !zones.is_empty(),
-            );
-            // Window zones: the camera's picture in each.
-            if layouts.peek && !layouts.zone_peek && !zones.is_empty() {
-                windows.update(&vr, &gpu, &mut zones);
-            } else {
-                windows.stop(&vr, &gpu, &mut zones);
-            }
+            room_view.watch(layouts.peek && layouts.zone_outlines && !zones.is_empty());
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
             let looking = layouts.peek
-                && layouts.zone_peek
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
                     let (eye, dir) = peek::gaze(&h);
@@ -2314,18 +2299,6 @@ fn show(
                         peek_page = false;
                     }
                     MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
-                    MenuEvent::Tap(Hit::ZoneModeToggle) => {
-                        layouts.zone_peek = !layouts.zone_peek;
-                        info!(
-                            "zones show {}",
-                            if !layouts.zone_peek {
-                                "the camera"
-                            } else {
-                                "Room View"
-                            }
-                        );
-                        dirty_since.get_or_insert(Instant::now());
-                    }
                     MenuEvent::Tap(Hit::OutlinesToggle) => {
                         layouts.zone_outlines = !layouts.zone_outlines;
                         dirty_since.get_or_insert(Instant::now());
@@ -2577,8 +2550,8 @@ fn show(
                 zones: layouts.zones.len(),
                 peek_problem: room_view.problem(),
                 zone_outlines: layouts.zone_outlines,
-                zone_windows: !layouts.zone_peek,
-                window_problem: windows.problem(),
+                zone_windows: false,
+                window_problem: None,
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host
@@ -2738,7 +2711,6 @@ fn show(
         s.destroy(&vr, &gpu);
     }
     vr.destroy_overlay(stash);
-    windows.stop(&vr, &gpu, &mut zones);
     for z in zones.drain(..) {
         z.destroy(&vr);
     }

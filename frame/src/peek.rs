@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
 use crate::art::{self, Chip, INK, LAVENDER, Seg};
-use crate::layout::{self, Placement};
+use crate::layout::{self, Mat3, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 
 // ---------------------------------------------------------------------------------------------
@@ -558,20 +558,23 @@ pub const ZONE_MAX_W: f32 = 1.6;
 
 /// The outline image's width in pixels (its height follows the zone's shape).
 const FRAME_PX: u32 = 512;
-const BAR_PX: (u32, u32) = (272, 72);
+const BAR_PX: (u32, u32) = (96, 72);
 /// Same scale as the screens' bars.
 const BAR_W_M: f32 = 0.575 * BAR_PX.0 as f32 / 1176.0;
-const B_TILT: (f32, f32) = (0.0, 172.0);
-const B_REMOVE: (f32, f32) = (184.0, 268.0);
-/// Grabbing this close to an edge (a fraction of the zone's smaller side, within limits)
-/// resizes from that edge; elsewhere it moves the zone.
-const EDGE_FRAC: f32 = 0.18;
-const EDGE_MIN_M: f32 = 0.02;
-const EDGE_MAX_M: f32 = 0.06;
+const B_REMOVE: (f32, f32) = (6.0, 90.0);
 const ZONE_MIN_H: f32 = 0.06;
 const ZONE_MAX_H: f32 = 1.2;
-/// Thumbstick on the tilt button: radians per event at full deflection.
-const STICK_TILT: f32 = 0.02;
+/// Corner handles: curved lines floating just outside each corner; pull one to resize.
+const HANDLE_PX: u32 = 128;
+const HANDLE_M: f32 = 0.06;
+/// Where the arc's centre of curvature sits in the handle image (fraction from its
+/// inner corner's opposite side): on the zone's corner.
+const HANDLE_PIVOT: f32 = 0.42;
+/// While carried, how far the zone goes each frame towards where the hand puts it (smooths
+/// the hand's shake; 1 = no smoothing).
+const CARRY_FOLLOW: f32 = 0.35;
+/// Thumbstick while carrying: metres along the laser per event at full deflection.
+const STICK_PUSH_M: f32 = 0.01;
 /// While resizing, the outline is drawn again at most this often (uploads are rationed).
 const RESIZE_REDRAW: Duration = Duration::from_millis(400);
 /// The thin outline's opacity while you're not working on the zone: hardly there.
@@ -649,39 +652,19 @@ fn frame_version(aspect: f32, thin: bool) -> (Vec<u8>, u32) {
     (img, h)
 }
 
-/// A zone's bar: [ tilt ][ × ]. `armed`: × shows a check (tap again).
+/// A zone's bar: [ × ]. `armed`: a check instead (tap again).
 pub fn bar_image(armed: bool) -> Vec<u8> {
     let shadow = 6.0;
     let (top, bot) = (2.0, BAR_PX.1 as f32 - shadow - 2.0);
     let cy = (top + bot) / 2.0;
-    let chip =
-        |(x0, x1): (f32, f32), r: f32, fill: [f32; 3]| -> Chip { (x0, top, x1, bot, r, fill) };
     let pink = if armed {
         [255.0, 128.0, 128.0]
     } else {
         [255.0, 179.0, 209.0]
     };
-    let chips = [chip(B_TILT, 32.0, LAVENDER), chip(B_REMOVE, 14.0, pink)];
-    let mid = |(a, b): (f32, f32)| (a + b) / 2.0;
+    let chips: [Chip; 1] = [(B_REMOVE.0, top, B_REMOVE.1, bot, 14.0, pink)];
+    let x = (B_REMOVE.0 + B_REMOVE.1) / 2.0;
     let mut segs: Vec<Seg> = Vec::new();
-    // tilt: a level line, a tilted one from the same corner, and an arc between them
-    let (ox, oy) = (mid(B_TILT) - 34.0, cy + 14.0);
-    let (len, ang) = (62.0f32, 0.55f32);
-    segs.push((ox, oy, ox + len, oy, 3.5));
-    segs.push((ox, oy, ox + len * ang.cos(), oy - len * ang.sin(), 3.5));
-    let rad = 36.0;
-    let n = 6;
-    for i in 0..n {
-        let (a0, a1) = (ang * i as f32 / n as f32, ang * (i + 1) as f32 / n as f32);
-        segs.push((
-            ox + rad * a0.cos(),
-            oy - rad * a0.sin(),
-            ox + rad * a1.cos(),
-            oy - rad * a1.sin(),
-            2.5,
-        ));
-    }
-    let x = mid(B_REMOVE);
     if armed {
         segs.push((x - 13.0, cy, x - 4.0, cy + 10.0, 4.0));
         segs.push((x - 4.0, cy + 10.0, x + 14.0, cy - 11.0, 4.0));
@@ -692,20 +675,72 @@ pub fn bar_image(armed: bool) -> Vec<u8> {
     art::paint(BAR_PX.0, BAR_PX.1, &chips, &segs, shadow, 4.5)
 }
 
-/// The zone's edges in its own plane (metres from its centre): left, right, bottom, top.
+/// Corner `k` (0 bottom-left, 1 bottom-right, 2 top-left, 3 top-right): which side it's on
+/// across (-1 left, +1 right) and up (-1 bottom, +1 top).
+fn corner_sides(k: usize) -> (f32, f32) {
+    (
+        if k % 2 == 1 { 1.0 } else { -1.0 },
+        if k >= 2 { 1.0 } else { -1.0 },
+    )
+}
+
+/// A corner handle: a thick curved line bending round corner `k` of the zone, white with a
+/// dark edge so it shows on any room.
+pub fn handle_image(k: usize) -> Vec<u8> {
+    let n = HANDLE_PX;
+    let (sx, sy) = corner_sides(k);
+    let nf = n as f32;
+    // the centre of curvature, towards the zone's inside (image y runs down)
+    let c = (
+        nf * (0.5 - sx * HANDLE_PIVOT),
+        nf * (0.5 + sy * HANDLE_PIVOT),
+    );
+    let radius = nf * 0.52;
+    let (stroke, edge) = (9.0f32, 2.5f32);
+    let mut img = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (dx, dy) = (px - c.0, py - c.1);
+            // only the quarter facing out of the corner, with round ends
+            let (ox, oy) = (dx * sx, -dy * sy);
+            let d = if ox >= 0.0 && oy >= 0.0 {
+                (dx.hypot(dy) - radius).abs()
+            } else {
+                let end_a = (c.0 + sx * radius - px).hypot(c.1 - py);
+                let end_b = (c.0 - px).hypot(c.1 - sy * radius - py);
+                end_a.min(end_b)
+            };
+            let o = ((y * n + x) * 4) as usize;
+            let a_out = (stroke + edge - d).clamp(0.0, 1.0);
+            let a_in = (stroke - d).clamp(0.0, 1.0);
+            let v = (255.0 * a_in) as u8;
+            img[o..o + 4].copy_from_slice(&[
+                v.max(40),
+                v.max(40),
+                v.max(50),
+                (a_out * 245.0) as u8,
+            ]);
+        }
+    }
+    img
+}
+
+/// The zone's edges in its own plane/// The zone's edges in its own plane (metres from its centre): left, right, bottom, top.
 type Rect = [f32; 4];
 
 /// What the trigger is doing to a zone.
 enum Grab {
-    /// Sliding it in its own plane under the laser (its tilt never changes); the thumbstick
-    /// meanwhile lifts it off or lowers it onto that plane.
-    Move {
+    /// Held like a tablet: it moves and turns with the hand (no roll); the thumbstick pushes
+    /// it along the laser.
+    Carry {
         device: u32,
-        hit0: [f32; 3],
-        pos0: [f32; 3],
-        lift: f32,
+        /// The zone's rotation and centre in the controller's frame at the grab.
+        rot: Mat3,
+        offset: [f32; 3],
+        push: f32,
     },
-    /// Pulling some of its edges (the others stay where they are).
+    /// Pulling corner handle edges (the others stay where they are).
     Resize {
         device: u32,
         hit0: [f32; 3],
@@ -713,20 +748,12 @@ enum Grab {
         rect0: Rect,
         edges: [bool; 4],
     },
-    /// Tilting it with the hand: it turns about its centre as the controller pitches.
-    Tilt {
-        device: u32,
-        hand0: f32,
-        pitch0: f32,
-    },
 }
 
 impl Grab {
     fn device(&self) -> u32 {
         match self {
-            Grab::Move { device, .. } | Grab::Resize { device, .. } | Grab::Tilt { device, .. } => {
-                *device
-            }
+            Grab::Carry { device, .. } | Grab::Resize { device, .. } => *device,
         }
     }
 }
@@ -748,22 +775,6 @@ fn ray_hits_plane(c: &sys::HmdMatrix34_t, point: [f32; 3], n: [f32; 3]) -> Optio
     (0.0..4.0)
         .contains(&t)
         .then(|| [0, 1, 2].map(|i| o[i] + d[i] * t))
-}
-
-/// The controller's pitch: how far its pointing direction is above level (radians).
-fn hand_pitch(c: &sys::HmdMatrix34_t) -> f32 {
-    (-c.m[1][2]).clamp(-1.0, 1.0).asin()
-}
-
-/// Which edges a grab at (u, v) (metres from the centre, v up) takes, for a zone this size.
-pub fn edges_at(u: f32, v: f32, w: f32, h: f32) -> [bool; 4] {
-    let band = (EDGE_FRAC * w.min(h)).clamp(EDGE_MIN_M, EDGE_MAX_M);
-    [
-        u < -w / 2.0 + band,
-        u > w / 2.0 - band,
-        v < -h / 2.0 + band,
-        v > h / 2.0 - band,
-    ]
 }
 
 /// The rectangle after pulling `edges` by (du, dv), kept within the size limits by stopping
@@ -802,9 +813,9 @@ pub struct Zone {
     /// Window mode: the camera's picture of the spot, under the outline (window.rs).
     video: OverlayHandle,
     video_shown: bool,
+    /// The corner handles (corner_sides order), shown with the bar.
+    handles: [OverlayHandle; 4],
     drag: Option<Grab>,
-    /// Where the laser last was on the bar (x, pixels), for the thumbstick on tilt.
-    bar_x: f32,
     /// The aspect the outline was drawn for, and when (redrawn sparingly while resizing).
     drawn_aspect: f32,
     drawn_at: Instant,
@@ -836,6 +847,17 @@ impl Zone {
             &format!("frame-mac-display.zonevideo.{n}"),
             &format!("Window zone {n}"),
         )?;
+        let mut handles = [0; 4];
+        for (k, h) in handles.iter_mut().enumerate() {
+            *h = vr.create_overlay(
+                &format!("frame-mac-display.zonecorner.{n}.{k}"),
+                &format!("Peek zone {n} corner"),
+            )?;
+            vr.set_sort_order(*h, 3);
+            vr.set_width(*h, HANDLE_M)?;
+            vr.enable_mouse(*h, HANDLE_PX as f32, HANDLE_PX as f32)?;
+            vr.set_raw_once(*h, &mut handle_image(k), HANDLE_PX, HANDLE_PX)?;
+        }
         vr.set_sort_order(video, 0);
         vr.set_sort_order(frame, 1);
         vr.set_sort_order(bar, 2);
@@ -848,8 +870,8 @@ impl Zone {
             bar,
             video,
             video_shown: false,
+            handles,
             drag: None,
-            bar_x: -1.0,
             drawn_aspect: 0.0,
             drawn_at: Instant::now(),
             remove_armed: None,
@@ -887,12 +909,18 @@ impl Zone {
             vr.set_alpha(self.frame, 1.0);
             if self.shown {
                 let _ = vr.show(self.bar);
+                for h in self.handles {
+                    let _ = vr.show(h);
+                }
             }
         } else {
             vr.set_texture_bounds(self.frame, 0.0, 0.0, 1.0, 0.5);
             // invisible still takes the laser, so pointing at it brings it up
             vr.set_alpha(self.frame, if self.outline { FAINT_ALPHA } else { 0.0 });
             vr.hide(self.bar);
+            for h in self.handles {
+                vr.hide(h);
+            }
         }
         self.solid = Some(solid);
     }
@@ -918,6 +946,14 @@ impl Zone {
             self.bar,
             &self.place.bar_transform(self.place.height_m(), bar_h),
         );
+        // each corner's curve bends round its corner, just in front of the zone
+        let (w, h) = (self.place.width_m, self.place.height_m());
+        let off = HANDLE_M * HANDLE_PIVOT;
+        for (k, &hd) in self.handles.iter().enumerate() {
+            let (sx, sy) = corner_sides(k);
+            let at = [sx * (w / 2.0 + off), sy * (h / 2.0 + off), 0.006];
+            let _ = vr.set_transform(hd, &self.place.pose(at));
+        }
     }
 
     /// Show the faint outline, or nothing, while you're not working on the zone.
@@ -939,10 +975,16 @@ impl Zone {
             let _ = vr.show(self.frame);
             if self.solid == Some(true) {
                 let _ = vr.show(self.bar);
+                for h in self.handles {
+                    let _ = vr.show(h);
+                }
             }
         } else {
             vr.hide(self.frame);
             vr.hide(self.bar);
+            for h in self.handles {
+                vr.hide(h);
+            }
             self.hide_video(vr);
         }
         self.shown = on;
@@ -962,7 +1004,9 @@ impl Zone {
     }
 
     pub fn hovered(&self, vr: &Vr) -> bool {
-        vr.is_hover_target(self.bar) || vr.is_hover_target(self.frame)
+        vr.is_hover_target(self.bar)
+            || vr.is_hover_target(self.frame)
+            || self.handles.iter().any(|&h| vr.is_hover_target(h))
     }
 
     /// The zone's axes: across (+x), up its face (+y), and out of its face (normal).
@@ -976,51 +1020,39 @@ impl Zone {
         [-w / 2.0, w / 2.0, -h / 2.0, h / 2.0]
     }
 
-    /// The trigger went down on the zone at (x, y_from_bottom) in its mouse pixels.
-    fn grab(&mut self, vr: &Vr, dev: u32, x: f32, y_up: f32) {
+    /// The trigger went down on the zone: hold it like a tablet.
+    fn carry(&mut self, vr: &Vr, dev: u32) {
+        if let Some(c) = vr.device_pose(dev) {
+            let rc = layout::rotation_of(&c);
+            let cm = c.m;
+            let rel = [0, 1, 2].map(|i| self.place.pos[i] - cm[i][3]);
+            let offset = [0, 1, 2].map(|i| (0..3).map(|r| cm[r][i] * rel[r]).sum());
+            let rot = layout::mat_mul(&layout::transpose(&rc), &self.place.rotation());
+            self.drag = Some(Grab::Carry {
+                device: dev,
+                rot,
+                offset,
+                push: 0.0,
+            });
+        }
+    }
+
+    /// The trigger went down on corner handle `k`: pull that corner.
+    fn grab_corner(&mut self, vr: &Vr, dev: u32, k: usize) {
         let Some(c) = vr.device_pose(dev) else {
             return;
         };
         let [_, _, n] = self.axes();
         let pos0 = self.place.pos;
         let hit0 = ray_hits_plane(&c, pos0, n).unwrap_or(pos0);
-        let (w, h) = (self.place.width_m, self.place.height_m());
-        let frame_h = self.frame_h.max(1) as f32;
-        let u = (x / FRAME_PX as f32 - 0.5) * w;
-        let v = (y_up / frame_h - 0.5) * h;
-        let edges = edges_at(u, v, w, h);
-        self.drag = Some(if edges.iter().any(|&e| e) {
-            Grab::Resize {
-                device: dev,
-                hit0,
-                pos0,
-                rect0: self.rect(),
-                edges,
-            }
-        } else {
-            Grab::Move {
-                device: dev,
-                hit0,
-                pos0,
-                lift: 0.0,
-            }
+        let (sx, sy) = corner_sides(k);
+        self.drag = Some(Grab::Resize {
+            device: dev,
+            hit0,
+            pos0,
+            rect0: self.rect(),
+            edges: [sx < 0.0, sx > 0.0, sy < 0.0, sy > 0.0],
         });
-    }
-
-    fn start_tilt(&mut self, vr: &Vr, dev: u32) {
-        if let Some(c) = vr.device_pose(dev) {
-            self.drag = Some(Grab::Tilt {
-                device: dev,
-                hand0: hand_pitch(&c),
-                pitch0: self.place.pitch,
-            });
-        }
-    }
-
-    fn set_pitch(&mut self, vr: &Vr, pitch: f32) {
-        let lim = std::f32::consts::FRAC_PI_2;
-        self.place.pitch = pitch.clamp(-lim, lim);
-        self.apply(vr);
     }
 
     /// Thumbstick: slide the zone in its own plane (left/right across it, up/down along it:
@@ -1033,7 +1065,7 @@ impl Zone {
         self.apply(vr);
     }
 
-    /// The grab in progress, followed: moving, resizing or tilting.
+    /// The grab in progress, followed: carried, or a corner pulled.
     fn follow(&mut self, vr: &Vr) {
         let Some(dev) = self.drag.as_ref().map(Grab::device) else {
             return;
@@ -1043,15 +1075,34 @@ impl Zone {
         };
         let [ax, ay, n] = self.axes();
         match self.drag.as_ref().unwrap() {
-            Grab::Move {
-                hit0, pos0, lift, ..
+            Grab::Carry {
+                rot, offset, push, ..
             } => {
-                let plane = [0, 1, 2].map(|i| pos0[i] + n[i] * lift);
-                if let Some(hit) = ray_hits_plane(&c, plane, n) {
-                    let lifted = [0, 1, 2].map(|i| hit0[i] + n[i] * lift);
-                    self.place.pos = [0, 1, 2].map(|i| plane[i] + hit[i] - lifted[i]);
-                    self.apply(vr);
-                }
+                let cm = c.m;
+                // the laser's direction (the controller's -z), for the thumbstick's push
+                let fwd = [-cm[0][2], -cm[1][2], -cm[2][2]];
+                let want = [0, 1, 2].map(|r| {
+                    cm[r][3] + (0..3).map(|i| cm[r][i] * offset[i]).sum::<f32>() + fwd[r] * push
+                });
+                let mut target = self.place;
+                target.set_rotation(&layout::mat_mul(&layout::rotation_of(&c), rot));
+                // ease towards where the hand puts it: steady, not shaky
+                let k = CARRY_FOLLOW;
+                let turn = |a: f32, b: f32| {
+                    let mut d = b - a;
+                    while d > std::f32::consts::PI {
+                        d -= std::f32::consts::TAU;
+                    }
+                    while d < -std::f32::consts::PI {
+                        d += std::f32::consts::TAU;
+                    }
+                    a + d * k
+                };
+                self.place.pos =
+                    [0, 1, 2].map(|i| self.place.pos[i] + (want[i] - self.place.pos[i]) * k);
+                self.place.yaw = turn(self.place.yaw, target.yaw);
+                self.place.pitch = turn(self.place.pitch, target.pitch);
+                self.apply(vr);
             }
             Grab::Resize {
                 hit0,
@@ -1075,11 +1126,6 @@ impl Zone {
                     self.apply(vr);
                 }
             }
-            Grab::Tilt { hand0, pitch0, .. } => {
-                // the zone's face turns up as the hand's front does
-                let p = pitch0 - (hand_pitch(&c) - hand0);
-                self.set_pitch(vr, p);
-            }
         }
     }
 
@@ -1095,85 +1141,73 @@ impl Zone {
         true
     }
 
-    /// Laser input on the zone and its bar, the grab in progress, and solid or faint.
+    /// Laser input on the zone, its corners and its bar, the grab in progress, and solid or
+    /// faint.
     pub fn handle(&mut self, vr: &Vr, _dt: f32) -> ZoneAction {
         let mut action = ZoneAction::None;
-        // the zone itself: pointing at it shows it solid; holding the trigger on it moves it
-        // (near an edge: resizes it); the thumbstick slides it, or while held lifts it
-        while let Some(ev) = vr.poll_overlay_event(self.frame) {
-            let t = ev.eventType;
-            if matches!(
-                t,
-                sys::EVREventType_EVREventType_VREvent_MouseMove
-                    | sys::EVREventType_EVREventType_VREvent_MouseEnter
-                    | sys::EVREventType_EVREventType_VREvent_MouseButtonDown
-                    | sys::EVREventType_EVREventType_VREvent_ScrollSmooth
-            ) {
-                self.last_hover = Instant::now();
-            }
-            if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
-                let m = unsafe { ev.data.mouse };
-                self.grab(vr, ev.trackedDeviceIndex, m.x, m.y);
-            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp {
-                if self.release(vr) {
-                    action = action.max(ZoneAction::Changed);
-                }
-            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
-                let s = unsafe { ev.data.scroll };
-                if let Some(Grab::Move { lift, .. }) = self.drag.as_mut() {
-                    *lift += s.ydelta * STICK_MOVE_M;
-                } else if self.drag.is_none() && (s.xdelta != 0.0 || s.ydelta != 0.0) {
-                    self.stick_move(vr, s.xdelta, s.ydelta);
-                    action = action.max(ZoneAction::Changed);
-                }
-            }
-        }
-        while let Some(ev) = vr.poll_overlay_event(self.bar) {
-            let t = ev.eventType;
-            if matches!(
+        let hover = |t: u32| {
+            matches!(
                 t,
                 sys::EVREventType_EVREventType_VREvent_MouseMove
                     | sys::EVREventType_EVREventType_VREvent_MouseEnter
                     | sys::EVREventType_EVREventType_VREvent_MouseButtonDown
                     | sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                     | sys::EVREventType_EVREventType_VREvent_ScrollSmooth
-            ) {
+            )
+        };
+        // the zone itself: pointing at it shows it solid; holding the trigger carries it; the
+        // thumbstick slides it, or while carried pushes it along the laser
+        while let Some(ev) = vr.poll_overlay_event(self.frame) {
+            let t = ev.eventType;
+            if hover(t) {
                 self.last_hover = Instant::now();
             }
-            if t == sys::EVREventType_EVREventType_VREvent_MouseMove
-                || t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown
-            {
-                self.bar_x = unsafe { ev.data.mouse }.x;
-            } else if t == sys::EVREventType_EVREventType_VREvent_MouseLeave {
-                self.bar_x = -1.0;
-            }
-            let within = |x: f32, (x0, x1): (f32, f32)| x >= x0 - 4.0 && x <= x1 + 4.0;
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
-                let x = self.bar_x;
-                if within(x, B_REMOVE) {
-                    if self.remove_armed.is_some_and(|t| t > Instant::now()) {
-                        action = action.max(ZoneAction::Remove);
-                    } else {
-                        self.remove_armed = Some(Instant::now() + REMOVE_CONFIRM);
-                        let _ = vr.set_raw_once(self.bar, &mut bar_image(true), BAR_PX.0, BAR_PX.1);
-                    }
-                } else if within(x, B_TILT) {
-                    self.start_tilt(vr, ev.trackedDeviceIndex);
-                }
+                self.carry(vr, ev.trackedDeviceIndex);
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp {
                 if self.release(vr) {
                     action = action.max(ZoneAction::Changed);
                 }
-            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth
-                && self.drag.is_none()
-                && within(self.bar_x, B_TILT)
-            {
-                // thumbstick on tilt: up leans the zone's top away (its face turns up)
+            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 let s = unsafe { ev.data.scroll };
-                if s.ydelta != 0.0 {
-                    self.set_pitch(vr, self.place.pitch - s.ydelta * STICK_TILT);
+                if let Some(Grab::Carry { push, .. }) = self.drag.as_mut() {
+                    *push += s.ydelta * STICK_PUSH_M;
+                } else if self.drag.is_none() && (s.xdelta != 0.0 || s.ydelta != 0.0) {
+                    self.stick_move(vr, s.xdelta, s.ydelta);
                     action = action.max(ZoneAction::Changed);
                 }
+            }
+        }
+        for k in 0..4 {
+            while let Some(ev) = vr.poll_overlay_event(self.handles[k]) {
+                let t = ev.eventType;
+                if hover(t) {
+                    self.last_hover = Instant::now();
+                }
+                if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+                    self.grab_corner(vr, ev.trackedDeviceIndex, k);
+                } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                    && self.release(vr)
+                {
+                    action = action.max(ZoneAction::Changed);
+                }
+            }
+        }
+        while let Some(ev) = vr.poll_overlay_event(self.bar) {
+            let t = ev.eventType;
+            if hover(t) {
+                self.last_hover = Instant::now();
+            }
+            if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+                if self.remove_armed.is_some_and(|t| t > Instant::now()) {
+                    action = action.max(ZoneAction::Remove);
+                } else {
+                    self.remove_armed = Some(Instant::now() + REMOVE_CONFIRM);
+                    let _ = vr.set_raw_once(self.bar, &mut bar_image(true), BAR_PX.0, BAR_PX.1);
+                }
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp && self.release(vr)
+            {
+                action = action.max(ZoneAction::Changed);
             }
         }
         if self.remove_armed.is_some_and(|t| t <= Instant::now()) {
@@ -1209,6 +1243,9 @@ impl Zone {
     }
 
     pub fn destroy(self, vr: &Vr) {
+        for h in self.handles {
+            vr.destroy_overlay(h);
+        }
         vr.destroy_overlay(self.video);
         vr.destroy_overlay(self.frame);
         vr.destroy_overlay(self.bar);
@@ -1265,15 +1302,46 @@ mod tests {
     }
 
     #[test]
-    fn grabbing_near_an_edge_takes_that_edge() {
-        let (w, h) = (0.6, 0.2);
-        assert_eq!(edges_at(0.0, 0.0, w, h), [false; 4], "the middle moves it");
-        assert_eq!(edges_at(-0.29, 0.0, w, h), [true, false, false, false]);
-        assert_eq!(
-            edges_at(0.29, 0.09, w, h),
-            [false, true, false, true],
-            "a corner"
-        );
+    fn corner_handles_draw_on_their_corners() {
+        for k in 0..4 {
+            let img = handle_image(k);
+            assert_eq!(img.len(), (HANDLE_PX * HANDLE_PX * 4) as usize);
+            let a = |x: u32, y: u32| img[((y * HANDLE_PX + x) * 4 + 3) as usize];
+            // the curve passes the image's outer corner side, not the inner one
+            let (sx, sy) = corner_sides(k);
+            let inner = (
+                if sx < 0.0 { HANDLE_PX - 4 } else { 3 },
+                if sy > 0.0 { HANDLE_PX - 4 } else { 3 },
+            );
+            assert_eq!(
+                a(inner.0, inner.1),
+                0,
+                "corner {k}: nothing at the zone's side"
+            );
+            assert!(
+                img.chunks(4).filter(|p| p[3] > 200).count() > 500,
+                "corner {k}: a curve"
+            );
+        }
+        if let Ok(p) = std::env::var("HANDLES_PPM") {
+            // the four corners round a zone-coloured square, as they sit
+            let n = HANDLE_PX;
+            let mut out = format!("P6\n{} {}\n255\n", n * 2, n * 2).into_bytes();
+            let imgs: Vec<Vec<u8>> = (0..4).map(handle_image).collect();
+            for y in 0..n * 2 {
+                for x in 0..n * 2 {
+                    // image row 0 is the top: top corners are 2 and 3
+                    let k = (x / n) as usize + if y < n { 2 } else { 0 };
+                    let o = (((y % n) * n + x % n) * 4) as usize;
+                    let px = &imgs[k][o..o + 4];
+                    let a = px[3] as u32;
+                    out.extend(
+                        [0, 1, 2].map(|c| ((px[c] as u32 * a + 90 * (255 - a)) / 255) as u8),
+                    );
+                }
+            }
+            std::fs::write(p, out).unwrap();
+        }
     }
 
     #[test]

@@ -189,7 +189,6 @@ pub enum Hit {
     PeekPage,
     PeekToggle,
     OutlinesToggle,
-    ZoneModeToggle,
     AddZone,
     ZonesToMe,
 }
@@ -640,19 +639,6 @@ fn peek_page(
         v.peek,
         Hit::PeekToggle,
     );
-    row(
-        chips,
-        hits,
-        labels,
-        "Zones show",
-        if v.zone_windows {
-            "Camera"
-        } else {
-            "Room View"
-        },
-        v.zone_windows,
-        Hit::ZoneModeToggle,
-    );
     if !v.zone_windows {
         row(
             chips,
@@ -705,8 +691,8 @@ fn peek_page(
     } else {
         note("Outlines show while Room View is on.", GREY);
     }
-    note("Grab it to move it; pull an edge to resize.", GREY);
-    note("Its bar: tilt (hold, or thumbstick), ×.", GREY);
+    note("Hold the trigger on it to carry it.", GREY);
+    note("Grab a corner curve to resize; × removes it.", GREY);
     if v.zone_windows
         && let Some(p) = &v.window_problem
     {
@@ -1126,7 +1112,7 @@ mod tests {
         v.peek_problem = Some("Steam's debug port isn't open".into());
         let (_, _, hits) = render(&t, &v);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::OutlinesToggle) && has(Hit::ZoneModeToggle));
+        assert!(has(Hit::OutlinesToggle));
         assert!(has(Hit::PeekToggle) && has(Hit::AddZone) && has(Hit::ZonesToMe) && has(Hit::Back));
         v.zones = 0;
         let (_, _, hits) = render(&t, &v);

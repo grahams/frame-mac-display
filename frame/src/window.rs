@@ -6,6 +6,8 @@
 //! pose then, plus the camera's factory calibration), through the camera's fisheye lens. Drawn
 //! only when a new picture comes (60 a second while the headset is worn; none in standby).
 
+#![allow(dead_code)] // camera windows are set aside for now (zones are Room View peeks)
+
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
