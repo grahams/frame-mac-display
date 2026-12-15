@@ -56,6 +56,8 @@ const BAR_FADED: f32 = 0.03;
 /// Thumbstick on a screen: radians around you, and metres up, per unit of stick per event.
 const STICK_TURN: f32 = 0.008;
 const STICK_LIFT: f32 = 0.006;
+/// Move-all held, thumbstick: metres per unit of stick per event (fine re-align).
+const GROUP_NUDGE_M: f32 = 0.0015;
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
@@ -526,6 +528,8 @@ struct Screen {
     last_bar_upload: Instant,
     /// The controller holding this screen's move-all button.
     group_device: Option<u32>,
+    /// The thumbstick while move-all is held (x, y), for the main loop's fine re-align.
+    group_stick: [f32; 2],
     /// Number badge, shown while arranging.
     badge: OverlayHandle,
     badge_shown: bool,
@@ -1053,6 +1057,7 @@ impl Screen {
             remove_armed: None,
             last_bar_upload: Instant::now(),
             group_device: None,
+            group_stick: [0.0; 2],
             badge,
             badge_shown: false,
             last_hover: Instant::now(), // show the bar briefly when the screen appears
@@ -1522,6 +1527,13 @@ impl Screen {
                 let s = unsafe { ev.data.scroll };
                 self.stick_move(vr, s.xdelta, s.ydelta);
                 action = action.max(Action::Changed);
+            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth
+                && self.group_device.is_some()
+            {
+                // move-all held: the thumbstick nudges everything (the main loop does it)
+                let s = unsafe { ev.data.scroll };
+                self.group_stick[0] += s.xdelta;
+                self.group_stick[1] += s.ydelta;
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
                 // Thumbstick on the bar: up/down resizes smoothly, left/right curves.
                 let s = unsafe { ev.data.scroll };
@@ -1680,6 +1692,14 @@ struct GroupDrag {
     yaw0: f32,
     /// Every screen's placement at the start, by layout key.
     start: HashMap<String, Placement>,
+    /// The peek zones' placements at the start (they move with the screens).
+    zones0: Vec<Placement>,
+    /// Fine re-align with the thumbstick: once used, the hand no longer moves things (its
+    /// shake would undo the nudges); everything is its start plus this offset.
+    nudge: [f32; 3],
+    stick: bool,
+    /// Which way you face at the start (x, z), for the nudges' left/right and forward.
+    facing: [f32; 2],
     t0: Instant,
     moved: bool,
 }
@@ -2040,11 +2060,18 @@ fn show(
                     && let Some(dev) = screens[i].group_device
                     && let Some(c) = vr.device_pose(dev)
                 {
+                    // facing as a unit vector on the floor (yaw 0 looks down +Z)
+                    let (_, yaw) = layout::viewer(vr.hmd_pose().as_ref());
+                    screens[i].group_stick = [0.0; 2];
                     group = Some(GroupDrag {
                         device: dev,
                         c0: [c.m[0][3], c.m[1][3], c.m[2][3]],
                         yaw0: controller_yaw(&c),
                         start: screens.iter().map(|s| (s.key.clone(), s.place)).collect(),
+                        zones0: zones.iter().map(|z| z.place).collect(),
+                        nudge: [0.0; 3],
+                        stick: false,
+                        facing: [yaw.sin(), yaw.cos()],
                         t0: Instant::now(),
                         moved: false,
                     });
@@ -2052,7 +2079,13 @@ fn show(
                 if action == Action::GroupRelease
                     && let Some(g) = group.take()
                 {
-                    if !g.moved && g.t0.elapsed() < Duration::from_millis(450) {
+                    if g.moved || g.stick {
+                        // the zones moved along: save them too
+                        for (l, z) in layouts.zones.iter_mut().zip(&zones) {
+                            *l = z.place;
+                        }
+                    }
+                    if !g.moved && !g.stick && g.t0.elapsed() < Duration::from_millis(450) {
                         // A tap. Two quick taps: tidy everything into a row.
                         if last_tap.is_some_and(|t| t.elapsed() < Duration::from_millis(700)) {
                             arrange = true;
@@ -2188,10 +2221,29 @@ fn show(
             if let Some(g) = &mut group
                 && let Some(c) = vr.device_pose(g.device)
             {
+                // Fine re-align: the thumbstick nudges everything a few millimetres at a time
+                // (left/right sideways, up/down further/nearer), and the hand stops counting.
+                let stick = screens
+                    .iter_mut()
+                    .map(|s| std::mem::take(&mut s.group_stick))
+                    .fold([0.0f32; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+                if stick != [0.0; 2] {
+                    g.stick = true;
+                    let [fx, fz] = g.facing;
+                    // right = facing turned clockwise (seen from above)
+                    g.nudge[0] += (-fz * stick[0] + fx * stick[1]) * GROUP_NUDGE_M;
+                    g.nudge[2] += (fx * stick[0] + fz * stick[1]) * GROUP_NUDGE_M;
+                }
                 // Move the whole arrangement with the controller: its position, and turning
                 // about the vertical axis (so everything stays level).
-                let now = [c.m[0][3], c.m[1][3], c.m[2][3]];
-                let dyaw = controller_yaw(&c) - g.yaw0;
+                let (now, dyaw) = if g.stick {
+                    ([0, 1, 2].map(|i| g.c0[i] + g.nudge[i]), 0.0)
+                } else {
+                    (
+                        [c.m[0][3], c.m[1][3], c.m[2][3]],
+                        controller_yaw(&c) - g.yaw0,
+                    )
+                };
                 let (sn, cs) = dyaw.sin_cos();
                 let shift = (0..3)
                     .map(|i| (now[i] - g.c0[i]).powi(2))
@@ -2207,6 +2259,17 @@ fn show(
                         s.place.yaw = p0.yaw + dyaw;
                         let _ = s.apply_placement(&vr);
                     }
+                }
+                for (z, p0) in zones.iter_mut().zip(&g.zones0) {
+                    let rel = [0, 1, 2].map(|i| p0.pos[i] - g.c0[i]);
+                    let mut p = *p0;
+                    p.pos = [
+                        now[0] + rel[0] * cs + rel[2] * sn,
+                        now[1] + rel[1],
+                        now[2] - rel[0] * sn + rel[2] * cs,
+                    ];
+                    p.yaw = p0.yaw + dyaw;
+                    z.set_place(&vr, p);
                 }
             }
             // Peek zones: the active session's, shown while peek is on.

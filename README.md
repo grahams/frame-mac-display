@@ -154,18 +154,19 @@ scrolls). Under each screen is its control bar, faded almost to nothing until yo
 | **Turn** (aqua) | Hold to turn the screen in place. |
 | **Stick move** (sage) | Hold the trigger on it, then push the thumbstick: left/right slides the screen around you, up/down raises or lowers it. |
 | **Reset** (orchid, a 2×2 grid) | Lays every screen out again with the preset that's set, or the last one you picked (Wrap around if none). |
-| **Move all** (sky) | Hold to move every screen together. Tap twice to lay them out in a neat row. |
+| **Move all** (sky) | Hold to move every screen and peek zone together. Tap twice to lay them out in a neat row. **Re-align:** hold it without moving your hand and push the thumbstick to nudge everything a few millimetres at a time (left/right: sideways; up/down: further/nearer). Use it when the headset's tracking has shifted things a little after it wakes. |
 | **Tuck away** (lavender) | Every screen hides; a small icon stays where the button was. Tap the icon to bring them back exactly where they were; hold and drag it to move it. |
 | **Rotate** (peach) | Portrait / landscape (virtual displays). |
 | **Add** (mint) | Adds a virtual display next to this one. |
 | **×** (pink) | Removes this virtual display (tap twice). |
 
-- **Snapping:** screens snap edge to edge when they touch, at the same depth, so a row of
-  monitors lines up perfectly. While you move screens, each shows its number.
+- **Numbers:** while you move screens, each shows its number.
 - **Mouse between screens:** the Mac arranges its displays the way the screens sit around you, so
   the mouse crosses from one screen to the next where they meet.
 - **Saved placement:** the layout is saved per Mac. Recentering (holding the Steam button) never
-  moves your screens.
+  moves your screens. The Frame's tracking can still shift everything by a few centimetres when
+  it re-finds its place in the room (after it wakes, say); its SteamVR runtime has no spatial
+  anchors to pin things to the room, so use Move all's re-align to put them back.
 
 ## How it works
 
