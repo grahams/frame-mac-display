@@ -59,7 +59,7 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 where you left it in that session. Drag its header (the grip dots)
 to move it; the × next to Connect turns the app off (start it again from the dashboard's + menu,
 or it starts with SteamVR next time). It opens while you point at it and folds down to one line
-when you point away. Lost it? Dashboard → **+** → **Frame Display** brings it in front of you.
+when you point away; folded, it shows the headset's battery (+ while charging). Lost it? Dashboard → **+** → **Frame Display** brings it in front of you.
 Everything is done with the laser: the controller buttons on their own (pointing at nothing)
 don't reach the app.
 - **Computer:** the Macs found on your network.

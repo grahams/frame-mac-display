@@ -141,6 +141,8 @@ pub struct View {
     pub headset_only: bool,
     /// The theme setting as shown ("Auto (dark)", "Light"…).
     pub theme: String,
+    /// The headset's battery: percent, and whether it's charging (shown when folded).
+    pub battery: Option<(u8, bool)>,
 }
 
 /// Something on the panel that can be tapped.
@@ -224,10 +226,23 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     labels.push((
         inner.0 + 54.0,
         y + HEADER_H / 2.0 + 11.0,
-        text.fit(&title, 30.0, inner.1 - inner.0 - 120.0),
+        text.fit(&title, 30.0, inner.1 - inner.0 - 230.0),
         30.0,
         INK,
     ));
+    // folded: the headset's battery, before the grip dots
+    if v.collapsed
+        && let Some((pct, charging)) = v.battery
+    {
+        let s = format!("{}{pct}%", if charging { "+" } else { "" });
+        let bw = text.width(&s, 26.0);
+        let col = if pct <= 15 && !charging {
+            [200.0, 60.0, 70.0]
+        } else {
+            INK
+        };
+        labels.push((inner.1 - 72.0 - bw, y + HEADER_H / 2.0 + 10.0, s, 26.0, col));
+    }
     // grip: six dots, "drag me"
     let cy = y + HEADER_H / 2.0;
     for gx in [inner.1 - 50.0, inner.1 - 34.0] {
@@ -893,6 +908,7 @@ mod tests {
             dark: false,
             headset_only: true,
             theme: "Auto (light)".into(),
+            battery: Some((46, false)),
         }
     }
 
@@ -930,7 +946,9 @@ mod tests {
             v2.hosts.clear();
             let mut v3 = view();
             v3.presets = true;
-            for (k, vv) in [view(), v2, v3.clone(), view(), v3].iter().enumerate() {
+            let mut v4 = view();
+            v4.collapsed = true;
+            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4].iter().enumerate() {
                 art::set_dark(k >= 3);
                 let (img, h, _) = render(&t, vv);
                 let mut out = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();

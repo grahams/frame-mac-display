@@ -331,6 +331,22 @@ extern "C" fn on_usr1(_: libc::c_int) {
     MENU_TO_ME.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The headset's battery (percent, charging), from its fuel gauge.
+fn battery() -> Option<(u8, bool)> {
+    let dir = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    let bat = dir.flatten().map(|e| e.path()).find(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("max1720x_bat"))
+    })?;
+    let pct = std::fs::read_to_string(bat.join("capacity"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let status = std::fs::read_to_string(bat.join("status")).unwrap_or_default();
+    Some((pct, matches!(status.trim(), "Charging" | "Full")))
+}
+
 /// Whether the app starts with SteamVR (its user service is enabled). None if unknown.
 fn autostart_enabled() -> Option<bool> {
     let out = std::process::Command::new("systemctl")
@@ -1781,6 +1797,8 @@ fn show(
     let mut sent_sessions: Option<(Vec<String>, Option<u32>)> = None;
     let headset_look = headset_appearance();
     let mut theme_checked = Instant::now() - Duration::from_secs(60);
+    let mut bat = battery();
+    let mut bat_checked = Instant::now();
     layouts.save(); // older files: written in the sessions format now
     let mut bring = false;
     // Last time anything was happening; while idle (no screens, nothing pointed at or held)
@@ -2367,7 +2385,12 @@ fn show(
                 menu_focus = menu_focus.max(Instant::now());
             }
             collapsed = Instant::now() > menu_focus + Duration::from_millis(900);
+            if bat_checked.elapsed() > Duration::from_secs(30) {
+                bat_checked = Instant::now();
+                bat = battery();
+            }
             let view = View {
+                battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host
                     .clone()
