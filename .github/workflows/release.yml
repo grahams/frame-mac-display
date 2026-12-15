@@ -5,7 +5,8 @@ name: Release
 # Version: the one in Cargo.toml if it hasn't been released yet, else the next patch number
 # after the newest release with the same major.minor (0.4.0, 0.4.1, 0.4.2…). To start a new
 # series, set the new version in Cargo.toml. Bump PROTOCOL_VERSION too if the messages changed.
-# Put [skip release] in the commit's first line to push without releasing.
+# Put [skip release] in the commit's first line to push without releasing (running the workflow
+# by hand releases anyway).
 on:
   push:
     branches: [main]
@@ -29,7 +30,7 @@ jobs:
           fetch-depth: 0
       - id: v
         run: |
-          if git log -1 --format=%s | grep -qF '[skip release]'; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && git log -1 --format=%s | grep -qF '[skip release]'; then
             echo "Skipped: [skip release] in the commit's first line"
             exit 0
           fi
