@@ -574,6 +574,10 @@ fn snap(path: &str) -> Result<()> {
             p.seq,
             (now_ns().saturating_sub(p.time_ns)) / 1_000_000
         );
+        if let Ok(dir) = std::env::var("CAMERA_RAW_DIR") {
+            let luma = c.pitch as usize * c.height as usize;
+            std::fs::write(format!("{dir}/eye{eye}.y"), &data[..luma])?;
+        }
         halves.push((c, data));
     }
     let step = 4usize;
