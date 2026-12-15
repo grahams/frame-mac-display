@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod art;
 #[cfg(target_os = "linux")]
+mod away;
+#[cfg(target_os = "linux")]
 mod camera;
 #[cfg(target_os = "linux")]
 mod client;
@@ -20,6 +22,8 @@ mod openvr;
 mod peek;
 #[cfg(target_os = "linux")]
 mod play;
+#[cfg(target_os = "linux")]
+mod update;
 #[cfg(target_os = "linux")]
 mod v4l2;
 #[cfg(target_os = "linux")]
@@ -44,6 +48,8 @@ fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some("peek") => peek::run_test(&args[1..]),
         Some("camera") => camera::run_test(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("headset") => away::probe(),
         Some("launch") => launch(),
         _ => {
             eprintln!(

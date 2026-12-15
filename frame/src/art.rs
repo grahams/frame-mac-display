@@ -292,7 +292,7 @@ const TIP_LABELS: [&str; TIPS] = [
     "Hold to move",
     "Hold to turn",
     "Reset to the preset",
-    "Move all screens",
+    "Move all (hold + stick: nudge)",
     "Tuck screens away",
     "Portrait / landscape",
     "Add a display",

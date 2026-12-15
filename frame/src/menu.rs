@@ -155,6 +155,11 @@ pub struct View {
     pub window_problem: Option<String>,
     /// Why Room View can't be switched (Steam's debug port, the dashboard), if it can't.
     pub peek_problem: Option<String>,
+    /// The update row's words ("Up to date", "Update to v0.5.1"…), and whether one is ready.
+    pub update: String,
+    pub update_ready: bool,
+    /// Disconnect while the headset is off.
+    pub off_when_removed: bool,
 }
 
 /// Something on the panel that can be tapped.
@@ -191,6 +196,10 @@ pub enum Hit {
     OutlinesToggle,
     AddZone,
     ZonesToMe,
+    /// The version row: install the newer release, or check again.
+    Update,
+    /// Disconnect while the headset is off, or not.
+    RemovedToggle,
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -420,9 +429,21 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP;
         // settings
-        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
+        chips.push((
+            inner.0,
+            y,
+            inner.1,
+            y + ROW_H,
+            14.0,
+            if v.update_ready { MINT } else { WHITE },
+        ));
         hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::Settings));
         labels.push((inner.0 + 20.0, y + 39.0, "Settings".into(), 26.0, INK));
+        if v.update_ready {
+            let s = "Update available";
+            let sw = text.width(s, 20.0);
+            labels.push((inner.1 - 56.0 - sw, y + 37.0, s.into(), 20.0, INK));
+        }
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP + 14.0;
 
@@ -864,6 +885,37 @@ fn settings_page(
         v.autostart == Some(true),
         Hit::Autostart,
     );
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        "Off when taken off",
+        onoff(v.off_when_removed),
+        v.off_when_removed,
+        Hit::RemovedToggle,
+    );
+    *y += 12.0;
+    section(labels, y, "APP");
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        &format!("Version {}", crate::update::VERSION),
+        &v.update,
+        v.update_ready,
+        Hit::Update,
+    );
+    if v.update_ready {
+        for line in [
+            "Tap to install it; the app restarts by itself.",
+            "Update the Mac app from the same release too.",
+        ] {
+            labels.push((inner.0 + 6.0, *y + 20.0, line.into(), 20.0, GREY));
+            *y += 30.0;
+        }
+    }
     *y += 14.0;
     let bh = 74.0;
     chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
@@ -1076,6 +1128,9 @@ mod tests {
             zone_windows: false,
             window_problem: None,
             peek_problem: None,
+            update: "Update to v9.9.9".into(),
+            update_ready: true,
+            off_when_removed: true,
         }
     }
 
@@ -1105,6 +1160,8 @@ mod tests {
                 && has(Hit::VirtualPlus)
                 && has(Hit::Quality)
                 && has(Hit::Autostart)
+                && has(Hit::RemovedToggle)
+                && has(Hit::Update)
                 && has(Hit::Back)
         );
         // peek zones page
@@ -1131,7 +1188,9 @@ mod tests {
             v4.collapsed = true;
             let mut v5 = view();
             v5.peek_page = true;
-            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4, v5]
+            let mut v6 = view();
+            v6.settings = true;
+            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4, v5, v6]
                 .iter()
                 .enumerate()
             {
