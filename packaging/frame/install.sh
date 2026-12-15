@@ -76,6 +76,26 @@ was_running=false
 systemctl --user is-active --quiet "$unit" && { was_running=true; systemctl --user stop "$unit"; }
 install -Dm755 "$src" "$bin.tmp" && mv "$bin.tmp" "$bin"
 
+# The camera helper (window zones). Replaced only when it changed: replacing it loses the
+# permission camera-permission.sh gives it.
+helper="$data/bin/frame-display-camgrab"
+if [[ -x "$repo/frame-display-camgrab" ]]; then
+    camgrab="$repo/frame-display-camgrab"
+elif command -v cc >/dev/null; then
+    camgrab="$("$repo/frame/camgrab/build.sh" | tail -1)"
+    camgrab="$repo/frame/camgrab/$camgrab"
+else
+    camgrab=""
+fi
+if [[ -n $camgrab ]]; then
+    if ! cmp -s "$camgrab" "$helper"; then
+        install -Dm755 "$camgrab" "$helper.tmp" && mv "$helper.tmp" "$helper"
+    fi
+    if ! getcap "$helper" 2>/dev/null | grep -q cap_sys_ptrace; then
+        say "Window zones need the camera permission once: $repo/packaging/frame/camera-permission.sh"
+    fi
+fi
+
 say "SteamVR dashboard entry (+ > Frame Display) and icons"
 icon="$repo/packaging/icon/icon_1024.png"
 py="$(command -v python3)"

@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod art;
 #[cfg(target_os = "linux")]
+mod camera;
+#[cfg(target_os = "linux")]
 mod client;
 #[cfg(target_os = "linux")]
 mod codec;
@@ -39,6 +41,7 @@ fn main() -> Result<()> {
         Some("connect") => client::run(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("peek") => peek::run_test(&args[1..]),
+        Some("camera") => camera::run_test(&args[1..]),
         Some("launch") => launch(),
         _ => {
             eprintln!(
