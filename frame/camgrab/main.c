@@ -64,7 +64,7 @@ struct cg_cam {
     uint32_t nbuf;        /* descriptors attached for this camera, in V4L2 index order */
     uint32_t minor;       /* the video node's minor, as the tracepoint names it */
     uint64_t plane_size;  /* bytes in each buffer */
-    char sensor[64];      /* media entity, e.g. "arcimx616 0-001a" */
+    char sensor[48];      /* media entity, e.g. "arcimx616 0-001a" */
 };
 
 struct cg_hello {

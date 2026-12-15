@@ -1778,6 +1778,7 @@ fn show(
     let mut menu_placed = vr.hmd_pose().is_some();
     // Peek zones: built for the active session (rebuilt when it changes).
     let room_view = RoomView::start();
+    let mut windows = crate::window::Windows::new();
     let mut zones: Vec<Zone> = Vec::new();
     let mut zones_for: Option<Option<usize>> = None;
     let mut zone_serial: u64 = 0;
@@ -1853,7 +1854,9 @@ fn show(
             }
             // Wait briefly for network events, then drain what is queued.
             let mut batch = Vec::new();
-            let idle = screens.is_empty() && lively.elapsed() > Duration::from_secs(2);
+            let idle = screens.is_empty()
+                && !windows.active()
+                && lively.elapsed() > Duration::from_secs(2);
             let wait = Duration::from_millis(if idle { 60 } else { 8 });
             match events.recv_timeout(wait) {
                 Ok(e) => batch.push(e),
@@ -2226,10 +2229,17 @@ fn show(
                 info!("peek zone removed ({} left)", layouts.zones.len());
                 dirty_since.get_or_insert(Instant::now());
             }
+            // Window zones: the camera's picture in each.
+            if layouts.peek && layouts.zone_windows && !zones.is_empty() {
+                windows.update(&vr, &gpu, &mut zones);
+            } else {
+                windows.stop(&vr, &gpu, &mut zones);
+            }
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
             let looking = layouts.peek
+                && !layouts.zone_windows
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
                     let (eye, dir) = peek::gaze(&h);
@@ -2296,6 +2306,18 @@ fn show(
                         peek_page = false;
                     }
                     MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
+                    MenuEvent::Tap(Hit::ZoneModeToggle) => {
+                        layouts.zone_windows = !layouts.zone_windows;
+                        info!(
+                            "zones show {}",
+                            if layouts.zone_windows {
+                                "the camera"
+                            } else {
+                                "Room View"
+                            }
+                        );
+                        dirty_since.get_or_insert(Instant::now());
+                    }
                     MenuEvent::Tap(Hit::OutlinesToggle) => {
                         layouts.zone_outlines = !layouts.zone_outlines;
                         dirty_since.get_or_insert(Instant::now());
@@ -2547,6 +2569,8 @@ fn show(
                 zones: layouts.zones.len(),
                 peek_problem: room_view.problem(),
                 zone_outlines: layouts.zone_outlines,
+                zone_windows: layouts.zone_windows,
+                window_problem: windows.problem(),
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host
@@ -2706,6 +2730,7 @@ fn show(
         s.destroy(&vr, &gpu);
     }
     vr.destroy_overlay(stash);
+    windows.stop(&vr, &gpu, &mut zones);
     for z in zones.drain(..) {
         z.destroy(&vr);
     }

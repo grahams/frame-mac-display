@@ -29,7 +29,7 @@ struct RawCam {
     nbuf: u32,
     minor: u32,
     plane_size: u64,
-    sensor: [u8; 64],
+    sensor: [u8; 48],
 }
 
 #[repr(C)]
@@ -86,6 +86,15 @@ pub fn helper_path() -> PathBuf {
     let beside = exe.with_file_name(HELPER);
     if beside.exists() {
         return beside;
+    }
+    // a build in a clone uses the installed helper: only that one has the permission
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = PathBuf::from(home)
+            .join(".local/share/frame-mac-display/bin")
+            .join(HELPER);
+        if installed.exists() {
+            return installed;
+        }
     }
     for up in exe.ancestors().skip(1) {
         let p = up.join("camgrab").join(HELPER);
@@ -177,6 +186,8 @@ impl Camera {
             return Err(fail(&mut child, why));
         }
         if n != std::mem::size_of::<RawHello>() || &buf[..8] != b"FDCAM001" {
+            // (its stderr is only read once it has been stopped: reading first would wait forever)
+            let _ = child.kill();
             let mut err = String::new();
             if let Some(e) = child.stderr.as_mut() {
                 let _ = e.read_to_string(&mut err);

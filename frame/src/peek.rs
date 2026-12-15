@@ -681,6 +681,9 @@ pub struct Zone {
     pub place: Placement,
     frame: OverlayHandle,
     bar: OverlayHandle,
+    /// Window mode: the camera's picture of the spot, under the outline (window.rs).
+    video: OverlayHandle,
+    video_shown: bool,
     drag: Option<ZoneDrag>,
     remove_armed: Option<Instant>,
     /// When the laser was last on the zone or its bar: it's solid (with its bar) until a
@@ -706,6 +709,13 @@ impl Zone {
             &format!("frame-mac-display.zonebar.{n}"),
             &format!("Peek zone {n} handle"),
         )?;
+        let video = vr.create_overlay(
+            &format!("frame-mac-display.zonevideo.{n}"),
+            &format!("Window zone {n}"),
+        )?;
+        vr.set_sort_order(video, 0);
+        vr.set_sort_order(frame, 1);
+        vr.set_sort_order(bar, 2);
         vr.set_width(bar, BAR_W_M)?;
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
         vr.set_raw_once(bar, &mut bar_image(false), BAR_PX.0, BAR_PX.1)?;
@@ -713,6 +723,8 @@ impl Zone {
             place,
             frame,
             bar,
+            video,
+            video_shown: false,
             drag: None,
             remove_armed: None,
             last_hover: Instant::now() - Duration::from_secs(10),
@@ -771,6 +783,8 @@ impl Zone {
     fn apply(&self, vr: &Vr) {
         let _ = vr.set_width(self.frame, self.place.width_m);
         let _ = vr.set_transform(self.frame, &self.place.transform());
+        let _ = vr.set_width(self.video, self.place.width_m);
+        let _ = vr.set_transform(self.video, &self.place.transform());
         let bar_h = BAR_W_M * BAR_PX.1 as f32 / BAR_PX.0 as f32;
         let _ = vr.set_transform(
             self.bar,
@@ -801,6 +815,7 @@ impl Zone {
         } else {
             vr.hide(self.frame);
             vr.hide(self.bar);
+            self.hide_video(vr);
         }
         self.shown = on;
     }
@@ -947,7 +962,28 @@ impl Zone {
         action
     }
 
+    /// Window mode: show this picture (a rendered Vulkan image whose top `rows_frac` of rows
+    /// is the zone).
+    pub fn show_video(&mut self, vr: &Vr, tex: &mut sys::VRVulkanTextureData_t, rows_frac: f32) {
+        if !self.shown {
+            return;
+        }
+        vr.set_texture_bounds(self.video, 0.0, 0.0, 1.0, rows_frac);
+        if vr.set_texture_vulkan(self.video, tex).is_ok() && !self.video_shown {
+            let _ = vr.show(self.video);
+            self.video_shown = true;
+        }
+    }
+
+    pub fn hide_video(&mut self, vr: &Vr) {
+        if self.video_shown {
+            vr.hide(self.video);
+            self.video_shown = false;
+        }
+    }
+
     pub fn destroy(self, vr: &Vr) {
+        vr.destroy_overlay(self.video);
         vr.destroy_overlay(self.frame);
         vr.destroy_overlay(self.bar);
     }

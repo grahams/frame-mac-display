@@ -22,6 +22,37 @@ const MAX_IMPORTS: u32 = 32;
 
 static VERT: &[u8] = include_bytes!("../shaders/fullscreen.vert.spv");
 static FRAG: &[u8] = include_bytes!("../shaders/nv12.frag.spv");
+static CAMERA_FRAG: &[u8] = include_bytes!("../shaders/camera.frag.spv");
+
+/// What a Converter draws with.
+#[derive(Clone, Copy)]
+pub struct Style {
+    frag: &'static [u8],
+    push_size: u32,
+    model: vk::SamplerYcbcrModelConversion,
+    range: vk::SamplerYcbcrRange,
+    ring: usize,
+}
+
+impl Style {
+    /// Decoded video: BT.709 narrow range, scaled to the target.
+    pub const VIDEO: Style = Style {
+        frag: FRAG,
+        push_size: 8,
+        model: vk::SamplerYcbcrModelConversion::YCBCR_709,
+        range: vk::SamplerYcbcrRange::ITU_NARROW,
+        ring: OUT_RING,
+    };
+    /// A colour camera's picture, projected onto a window zone (shaders/camera.frag): BT.601
+    /// full range, as camera ISPs write it. Several zones share one, so a longer ring.
+    pub const CAMERA: Style = Style {
+        frag: CAMERA_FRAG,
+        push_size: 112,
+        model: vk::SamplerYcbcrModelConversion::YCBCR_601,
+        range: vk::SamplerYcbcrRange::ITU_FULL,
+        ring: 8,
+    };
+}
 
 pub struct Gpu {
     _entry: ash::Entry,
@@ -192,6 +223,7 @@ pub struct Converter {
     next: usize,
     imports: HashMap<(u32, u32), Imported>,
     generation: u32,
+    style: Style,
     /// Output (visible) size.
     pub width: u32,
     pub height: u32,
@@ -199,13 +231,17 @@ pub struct Converter {
 
 impl Converter {
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+        Self::with_style(gpu, width, height, Style::VIDEO)
+    }
+
+    pub fn with_style(gpu: &Gpu, width: u32, height: u32, style: Style) -> Result<Self> {
         let d = &gpu.device;
         unsafe {
             let conv = d.create_sampler_ycbcr_conversion(
                 &vk::SamplerYcbcrConversionCreateInfo::default()
                     .format(NV12)
-                    .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_709)
-                    .ycbcr_range(vk::SamplerYcbcrRange::ITU_NARROW)
+                    .ycbcr_model(style.model)
+                    .ycbcr_range(style.range)
                     .x_chroma_offset(vk::ChromaLocation::MIDPOINT)
                     .y_chroma_offset(vk::ChromaLocation::MIDPOINT)
                     .chroma_filter(vk::Filter::LINEAR),
@@ -248,7 +284,7 @@ impl Converter {
             let push = [vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::FRAGMENT,
                 offset: 0,
-                size: 8,
+                size: style.push_size,
             }];
             let dsls = [dsl];
             let layout = d.create_pipeline_layout(
@@ -257,7 +293,7 @@ impl Converter {
                     .push_constant_ranges(&push),
                 None,
             )?;
-            let pipeline = create_pipeline(d, layout)?;
+            let pipeline = create_pipeline(d, layout, style.frag)?;
             let cmd_pool = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(gpu.queue_family)
@@ -271,7 +307,7 @@ impl Converter {
             )?[0];
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let mut targets = Vec::new();
-            for _ in 0..OUT_RING {
+            for _ in 0..style.ring {
                 targets.push(create_target(gpu, width, height)?);
             }
             Ok(Converter {
@@ -288,6 +324,7 @@ impl Converter {
                 next: 0,
                 imports: HashMap::new(),
                 generation: 0,
+                style,
                 width,
                 height,
             })
@@ -440,6 +477,30 @@ impl Converter {
         layout: &Nv12Layout,
         export: impl FnOnce() -> Result<OwnedFd>,
     ) -> Result<usize> {
+        let scale = [
+            self.width as f32 / layout.coded_width as f32,
+            self.height as f32 / layout.coded_height as f32,
+        ];
+        let bytes: Vec<u8> = scale.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        self.render(gpu, generation, index, layout, &bytes, self.height, export)
+    }
+
+    /// Draw buffer `index` into the next target with the style's shader and these push
+    /// constants, into its top `rows` rows only (the rest is undefined: show it with texture
+    /// bounds), and wait for the
+    /// GPU. Returns the target's index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        gpu: &Gpu,
+        generation: u32,
+        index: u32,
+        layout: &Nv12Layout,
+        push: &[u8],
+        rows: u32,
+        export: impl FnOnce() -> Result<OwnedFd>,
+    ) -> Result<usize> {
+        let rows = rows.clamp(1, self.height);
         if generation != self.generation {
             self.drop_imports(gpu);
             self.generation = generation;
@@ -498,7 +559,7 @@ impl Converter {
                 offset: vk::Offset2D::default(),
                 extent: vk::Extent2D {
                     width: self.width,
-                    height: self.height,
+                    height: rows,
                 },
             };
             d.cmd_begin_rendering(
@@ -516,7 +577,7 @@ impl Converter {
                     x: 0.0,
                     y: 0.0,
                     width: self.width as f32,
-                    height: self.height as f32,
+                    height: rows as f32,
                     min_depth: 0.0,
                     max_depth: 1.0,
                 }],
@@ -530,17 +591,12 @@ impl Converter {
                 &[im.set],
                 &[],
             );
-            let scale = [
-                self.width as f32 / layout.coded_width as f32,
-                self.height as f32 / layout.coded_height as f32,
-            ];
-            let bytes: Vec<u8> = scale.iter().flat_map(|f| f.to_ne_bytes()).collect();
             d.cmd_push_constants(
                 self.cmd,
                 self.layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
-                &bytes,
+                push,
             );
             d.cmd_draw(self.cmd, 3, 1, 0, 0);
             d.cmd_end_rendering(self.cmd);
@@ -739,9 +795,13 @@ fn shader(d: &ash::Device, spv: &[u8]) -> Result<vk::ShaderModule> {
     })
 }
 
-fn create_pipeline(d: &ash::Device, layout: vk::PipelineLayout) -> Result<vk::Pipeline> {
+fn create_pipeline(
+    d: &ash::Device,
+    layout: vk::PipelineLayout,
+    frag: &[u8],
+) -> Result<vk::Pipeline> {
     let vs = shader(d, VERT)?;
-    let fs = shader(d, FRAG)?;
+    let fs = shader(d, frag)?;
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)

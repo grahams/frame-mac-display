@@ -22,6 +22,8 @@ mod peek;
 mod play;
 #[cfg(target_os = "linux")]
 mod v4l2;
+#[cfg(target_os = "linux")]
+mod window;
 
 use anyhow::Result;
 

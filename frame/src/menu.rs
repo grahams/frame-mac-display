@@ -150,6 +150,9 @@ pub struct View {
     pub zones: usize,
     /// Zones' faint outlines shown.
     pub zone_outlines: bool,
+    /// Zones are camera windows (else Room View peeks).
+    pub zone_windows: bool,
+    pub window_problem: Option<String>,
     /// Why Room View can't be switched (Steam's debug port, the dashboard), if it can't.
     pub peek_problem: Option<String>,
 }
@@ -186,6 +189,7 @@ pub enum Hit {
     PeekPage,
     PeekToggle,
     OutlinesToggle,
+    ZoneModeToggle,
     AddZone,
     ZonesToMe,
 }
@@ -640,6 +644,19 @@ fn peek_page(
         chips,
         hits,
         labels,
+        "Zones show",
+        if v.zone_windows {
+            "Camera"
+        } else {
+            "Room View"
+        },
+        v.zone_windows,
+        Hit::ZoneModeToggle,
+    );
+    row(
+        chips,
+        hits,
+        labels,
         "Outlines",
         if v.zone_outlines { "On" } else { "Off" },
         v.zone_outlines,
@@ -676,10 +693,20 @@ fn peek_page(
         *y += 26.0;
     };
     note("Put a zone over your keyboard or mouse.", GREY);
-    note("Look at it and the room shows (Room View).", GREY);
+    if v.zone_windows {
+        note("Each zone is a live window to the room.", GREY);
+    } else {
+        note("Look at it and the room shows (Room View).", GREY);
+    }
     note("Outlines off: point at a zone to find it.", GREY);
     note("Its bar: size, move, shape, × to remove.", GREY);
-    if let Some(p) = &v.peek_problem {
+    if v.zone_windows
+        && let Some(p) = &v.window_problem
+    {
+        note(&format!("No camera: {p}"), [200.0, 60.0, 70.0]);
+    } else if !v.zone_windows
+        && let Some(p) = &v.peek_problem
+    {
         note(&format!("Can't switch Room View: {p}"), [200.0, 60.0, 70.0]);
     }
     *y += 14.0;
@@ -1052,6 +1079,8 @@ mod tests {
             peek: true,
             zones: 2,
             zone_outlines: true,
+            zone_windows: false,
+            window_problem: None,
             peek_problem: None,
         }
     }
@@ -1090,7 +1119,7 @@ mod tests {
         v.peek_problem = Some("Steam's debug port isn't open".into());
         let (_, _, hits) = render(&t, &v);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::OutlinesToggle));
+        assert!(has(Hit::OutlinesToggle) && has(Hit::ZoneModeToggle));
         assert!(has(Hit::PeekToggle) && has(Hit::AddZone) && has(Hit::ZonesToMe) && has(Hit::Back));
         v.zones = 0;
         let (_, _, hits) = render(&t, &v);

@@ -152,6 +152,23 @@ impl Vr {
             .then_some(poses[0].mDeviceToAbsoluteTracking)
     }
 
+    /// The headset's pose `seconds` from now (negative: in the past, extrapolated by SteamVR).
+    pub fn hmd_pose_at(&self, seconds: f32) -> Option<HmdMatrix34_t> {
+        let mut poses: [TrackedDevicePose_t; 1] = unsafe { std::mem::zeroed() };
+        call!(
+            self.system,
+            GetDeviceToAbsoluteTrackingPose(ROOM, seconds, poses.as_mut_ptr(), 1)
+        );
+        poses[0]
+            .bPoseIsValid
+            .then_some(poses[0].mDeviceToAbsoluteTracking)
+    }
+
+    /// Overlays with a higher sort order draw over lower ones where they overlap.
+    pub fn set_sort_order(&self, h: OverlayHandle, order: u32) {
+        call!(self.overlay, SetOverlaySortOrder(h, order));
+    }
+
     /// Returns true if SteamVR asked us to quit.
     #[allow(non_upper_case_globals)]
     pub fn poll_quit(&self) -> bool {
