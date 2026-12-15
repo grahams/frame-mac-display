@@ -269,7 +269,8 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         }
     }
     hits.push(((inner.0, y, inner.1, y + HEADER_H), Hit::Header));
-    y += HEADER_H + 22.0;
+    // folded, nothing follows the header: no gap under it
+    y += HEADER_H + if v.collapsed { 0.0 } else { 22.0 };
 
     if !v.collapsed && v.peek_page {
         peek_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);

@@ -660,13 +660,13 @@ impl Layouts {
 
     /// A new, empty session ("Session N"), made active. Returns its index.
     pub fn new_session(&mut self) -> usize {
-        let n = self
+        // the lowest number not in use, so removed sessions' numbers come round again
+        let used: Vec<u32> = self
             .sessions
             .iter()
             .filter_map(|s| s.name.strip_prefix("Session ")?.parse::<u32>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1;
+            .collect();
+        let n = (1..).find(|n| !used.contains(n)).unwrap();
         self.sessions.push(Session {
             name: format!("Session {n}"),
             ..Default::default()
@@ -770,6 +770,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_sessions_take_the_lowest_free_number() {
+        let mut l = Layouts::default();
+        for _ in 0..3 {
+            l.new_session();
+        }
+        let names = |l: &Layouts| {
+            l.sessions
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&l), ["Session 1", "Session 2", "Session 3"]);
+        l.delete_session(1);
+        let i = l.new_session();
+        assert_eq!(
+            l.sessions[i].name, "Session 2",
+            "a removed number comes round again"
+        );
+        let i = l.new_session();
+        assert_eq!(l.sessions[i].name, "Session 4");
     }
 
     #[test]
