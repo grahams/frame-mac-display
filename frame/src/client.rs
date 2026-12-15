@@ -1832,6 +1832,9 @@ fn show(
     let headset_look = headset_appearance();
     let mut theme_checked = Instant::now() - Duration::from_secs(60);
     let mut bat = battery();
+    let mut away = crate::away::AwayTimer::default();
+    let mut worn_checked = Instant::now();
+    let mut last_worn: Option<bool> = None;
     let mut bat_checked = Instant::now();
     layouts.save(); // older files: written in the sessions format now
     let mut bring = false;
@@ -2295,6 +2298,7 @@ fn show(
             }
             // The menu panel.
             let mut want_connect = false;
+            let mut want_disconnect: Option<&str> = None;
             // a session picked on the Mac: like tapping it in the menu
             match mac_pick.take() {
                 Some(Some(i)) if (i as usize) < layouts.sessions.len() => {
@@ -2470,26 +2474,56 @@ fn show(
                         return Ok(());
                     }
                     MenuEvent::Tap(Hit::Main) => {
+                        away.forget(); // by hand: it doesn't reconnect by itself
                         if conn == Conn::Idle {
                             want_connect = true;
                         } else {
-                            info!("disconnecting (menu)");
-                            let _ = cmds.send(NetCmd::Disconnect);
-                            conn = Conn::Idle;
-                            mac_settings = None;
-                            pending_layout = None;
-                            for s in screens.drain(..) {
-                                s.destroy(&vr, &gpu);
-                            }
-                            if hidden {
-                                hidden = false;
-                                layouts.hidden = false;
-                                vr.hide(stash);
-                            }
-                            layouts.save();
+                            want_disconnect = Some("menu");
                         }
                     }
+                    MenuEvent::Tap(Hit::RemovedToggle) => {
+                        layouts.off_when_removed = !layouts.off_when_removed;
+                        away.forget();
+                        info!("off when taken off: {}", layouts.off_when_removed);
+                        dirty_since.get_or_insert(Instant::now());
+                    }
                 }
+            }
+            // The headset taken off for a while: disconnect (the Mac gets its windows and
+            // screens back); put on again: reconnect.
+            if layouts.off_when_removed && worn_checked.elapsed() >= Duration::from_millis(500) {
+                worn_checked = Instant::now();
+                let worn = crate::away::worn(vr.hmd_activity());
+                if worn != last_worn {
+                    info!("headset worn: {worn:?}");
+                    last_worn = worn;
+                }
+                match away.update(worn, conn != Conn::Idle, Instant::now()) {
+                    Some(crate::away::Change::Away) => want_disconnect = Some("headset taken off"),
+                    Some(crate::away::Change::Back) => {
+                        info!("headset on again: reconnecting");
+                        want_connect = true;
+                    }
+                    None => {}
+                }
+            }
+            if let Some(why) = want_disconnect.take()
+                && conn != Conn::Idle
+            {
+                info!("disconnecting ({why})");
+                let _ = cmds.send(NetCmd::Disconnect);
+                conn = Conn::Idle;
+                mac_settings = None;
+                pending_layout = None;
+                for s in screens.drain(..) {
+                    s.destroy(&vr, &gpu);
+                }
+                if hidden {
+                    hidden = false;
+                    layouts.hidden = false;
+                    vr.hide(stash);
+                }
+                layouts.save();
             }
             if want_connect {
                 let pick = hosts
@@ -2579,6 +2613,7 @@ fn show(
                 peek_problem: room_view.problem(),
                 update: update_state.label(),
                 update_ready: matches!(update_state, crate::update::State::Available(_)),
+                off_when_removed: layouts.off_when_removed,
                 zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
                 window_problem: None,

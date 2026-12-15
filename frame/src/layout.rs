@@ -545,6 +545,10 @@ pub struct Layouts {
     /// Zones show a faint outline when you're not working on them (off: invisible).
     #[serde(default = "yes")]
     pub zone_outlines: bool,
+    /// Taking the headset off for a while disconnects (the Mac's virtual displays go); putting
+    /// it on again reconnects.
+    #[serde(default = "yes")]
+    pub off_when_removed: bool,
     /// Zones are Room View peeks (look at one and Room View turns on) instead of live camera
     /// windows, the default.
     #[serde(default)]
@@ -592,6 +596,7 @@ impl Default for Layouts {
             zones: Vec::new(),
             peek: true,
             zone_outlines: true,
+            off_when_removed: true,
             zone_peek: false,
         }
     }

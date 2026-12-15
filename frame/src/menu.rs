@@ -158,6 +158,8 @@ pub struct View {
     /// The update row's words ("Up to date", "Update to v0.5.1"…), and whether one is ready.
     pub update: String,
     pub update_ready: bool,
+    /// Disconnect while the headset is off.
+    pub off_when_removed: bool,
 }
 
 /// Something on the panel that can be tapped.
@@ -196,6 +198,8 @@ pub enum Hit {
     ZonesToMe,
     /// The version row: install the newer release, or check again.
     Update,
+    /// Disconnect while the headset is off, or not.
+    RemovedToggle,
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -881,6 +885,16 @@ fn settings_page(
         v.autostart == Some(true),
         Hit::Autostart,
     );
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        "Off when taken off",
+        onoff(v.off_when_removed),
+        v.off_when_removed,
+        Hit::RemovedToggle,
+    );
     *y += 12.0;
     section(labels, y, "APP");
     setting(
@@ -1116,6 +1130,7 @@ mod tests {
             peek_problem: None,
             update: "Update to v9.9.9".into(),
             update_ready: true,
+            off_when_removed: true,
         }
     }
 
@@ -1145,6 +1160,8 @@ mod tests {
                 && has(Hit::VirtualPlus)
                 && has(Hit::Quality)
                 && has(Hit::Autostart)
+                && has(Hit::RemovedToggle)
+                && has(Hit::Update)
                 && has(Hit::Back)
         );
         // peek zones page

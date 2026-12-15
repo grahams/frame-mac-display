@@ -99,7 +99,12 @@ don't reach the app.
   removing a screen re-arranges them; moving one yourself switches back to arranging by hand.
 - **Settings:**
   - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
-  - *Headset:* control bars fading or always shown, theme, and starting with SteamVR.
+  - *Headset:* control bars fading or always shown, theme, starting with SteamVR, and **Off
+    when taken off** (on by default): take the headset off for 10 seconds and it disconnects,
+    so the virtual displays go away, their windows move back to the Mac's screens, and the
+    Mac's own screens come back on. Put it back on and it reconnects to the same Mac and
+    session. A quick lift of under 10 seconds changes nothing.
+  - *App:* the version, and **Update to …** when a new release is out.
 - **Theme:** *Auto* follows the Mac's light or dark mode while connected, otherwise the
   headset's own preference, otherwise the time of day (dark from 7 pm to 7 am). Or pick
   *Light* or *Dark*.

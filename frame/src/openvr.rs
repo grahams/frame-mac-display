@@ -231,6 +231,12 @@ impl Vr {
             .then_some(poses[0].mDeviceToAbsoluteTracking)
     }
 
+    /// The headset's activity level (EDeviceActivityLevel: 0 idle, 1 in use, 2 in-use timeout,
+    /// 3 standby, 4 idle timeout; -1 unknown).
+    pub fn hmd_activity(&self) -> i32 {
+        call!(self.system, GetTrackedDeviceActivityLevel(0))
+    }
+
     /// Overlays with a higher sort order draw over lower ones where they overlap.
     pub fn set_sort_order(&self, h: OverlayHandle, order: u32) {
         call!(self.overlay, SetOverlaySortOrder(h, order));
@@ -246,6 +252,15 @@ impl Vr {
         ) {
             match ev.eventType {
                 EVREventType_EVREventType_VREvent_Quit => return true,
+                // the headset taken off / put on (logged: the away timer polls the level)
+                EVREventType_EVREventType_VREvent_TrackedDeviceUserInteractionStarted
+                | EVREventType_EVREventType_VREvent_TrackedDeviceUserInteractionEnded
+                | EVREventType_EVREventType_VREvent_EnterStandbyMode
+                | EVREventType_EVREventType_VREvent_LeaveStandbyMode
+                    if ev.trackedDeviceIndex == 0 =>
+                {
+                    tracing::info!("headset event {}", ev.eventType)
+                }
                 // Recentring (holding the Steam button) moves the standing/seated spaces, not
                 // ROOM: logged to confirm screens stay put.
                 EVREventType_EVREventType_VREvent_StandingZeroPoseReset
