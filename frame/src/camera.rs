@@ -511,16 +511,17 @@ fn lenses_from(eeprom: &[u8], dev: &serde_json::Value) -> Result<[Lens; 2]> {
             .and_then(|a| a.iter().find(|i| i["cameraModel"] == "kb"))
             .context("calibration: no kb intrinsics")?;
         let f = |k: &str| kb[k].as_f64().unwrap_or(0.0);
-        let crop_x = c["cropRegion"]["x"].as_f64().unwrap_or(0.0);
-        let crop_y = c["cropRegion"]["y"].as_f64().unwrap_or(0.0);
+        // XRService's 8-bit pictures are the whole sensor (measured 2026-12-15: the image
+        // circle sits where the intrinsics say, all 2464 columns are picture), so the
+        // calibration's cropRegion doesn't apply.
         let (cr, ct) = pose(&c["extrinsics"], 1e-3).context("calibration: extrinsics")?;
         let r = mat_mul(&hr, &cr);
         let t = mat_vec(&hr, ct);
         out[eye] = Some(Lens {
             fx: f("fx"),
             fy: f("fy"),
-            cx: f("cx") - crop_x,
-            cy: f("cy") - crop_y,
+            cx: f("cx"),
+            cy: f("cy"),
             k: [f("k1"), f("k2"), f("k3"), f("k4")],
             r,
             t: [t[0] + ht[0], t[1] + ht[1], t[2] + ht[2]],
@@ -643,8 +644,8 @@ mod tests {
            "extrinsics": {"plus_x": [0, -1, 0], "plus_z": [0, 0, 1], "position": [-32, -5, 57]}}
         ]}trailing"#;
         let [l, r] = lenses_from(rig, &dev).unwrap();
-        assert_eq!(l.cx, 531.0);
-        assert_eq!(r.cx, 1125.0);
+        assert_eq!(l.cx, 1081.0);
+        assert_eq!(r.cx, 1375.0);
         // CAD +x is the head's left, +z its front: the left camera is left (-x) and forward (-z)
         assert!((l.t[0] + 0.032).abs() < 1e-9 && (l.t[2] + 0.057).abs() < 1e-9);
         // its optical axis (CAD +z) looks forward: head -z

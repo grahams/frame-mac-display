@@ -157,7 +157,7 @@ impl Windows {
                     let geo = Geometry::new(&z.place, hmd, &lenses[eye]);
                     let px = lenses[eye].project(geo.point(0.5, 0.5))?;
                     let c = &cam.cams[eye];
-                    let (w, h) = (c.valid_width as f64, c.height as f64);
+                    let (w, h) = (c.width as f64, c.height as f64);
                     if px[0] < 0.0 || px[1] < 0.0 || px[0] > w || px[1] > h {
                         return None;
                     }
@@ -172,12 +172,14 @@ impl Windows {
             let pic = fresh[eye].unwrap();
             let c = &cam.cams[eye];
             let layout = Nv12Layout {
-                coded_width: c.valid_width,
+                // the whole row is picture in 8-bit NV12 (the helper's valid_width is for
+                // the 10-bit packed format)
+                coded_width: c.width,
                 coded_height: c.height,
                 stride: c.pitch,
                 uv_offset: c.pitch * c.height,
             };
-            let push = geo.push(&lenses[eye], c.valid_width, c.height, &z.place);
+            let push = geo.push(&lenses[eye], c.width, c.height, &z.place);
             let rows_frac = (z.place.height_m() / z.place.width_m).clamp(0.05, 1.0);
             let rows = (TEX as f32 * rows_frac).round() as u32;
             let key = eye as u32 * 64 + pic.index;
