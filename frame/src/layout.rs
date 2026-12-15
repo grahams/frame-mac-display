@@ -487,6 +487,9 @@ pub struct Session {
     /// Where the menu was left in this session (it goes there once connected).
     #[serde(default)]
     pub menu: Option<Placement>,
+    /// Peek zones: looking at one shows the real room (Room View) there.
+    #[serde(default)]
+    pub zones: Vec<Placement>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -527,6 +530,16 @@ pub struct Layouts {
     /// "auto" (the Mac's, else the headset's, else the time of day), "light" or "dark".
     #[serde(default = "auto")]
     pub theme: String,
+    /// The active session's peek zones (working copy, like `screens`).
+    #[serde(default)]
+    pub zones: Vec<Placement>,
+    /// Peek zones switch Room View when looked at (off: they're hidden and do nothing).
+    #[serde(default = "yes")]
+    pub peek: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn auto() -> String {
@@ -562,6 +575,8 @@ impl Default for Layouts {
             menu: None,
             theme: auto(),
             preset: None,
+            zones: Vec::new(),
+            peek: true,
         }
     }
 }
@@ -617,6 +632,7 @@ impl Layouts {
             self.sessions[i].screens = self.screens.clone();
             self.sessions[i].preset = self.preset;
             self.sessions[i].menu = self.menu;
+            self.sessions[i].zones = self.zones.clone();
         }
     }
 
@@ -626,6 +642,7 @@ impl Layouts {
         self.active = Some(i);
         self.screens = self.sessions[i].screens.clone();
         self.preset = self.sessions[i].preset;
+        self.zones = self.sessions[i].zones.clone();
         if self.sessions[i].menu.is_some() {
             self.menu = self.sessions[i].menu;
         }
@@ -656,6 +673,7 @@ impl Layouts {
         self.active = match self.active {
             Some(a) if a == i => {
                 self.screens.clear();
+                self.zones.clear();
                 None
             }
             Some(a) if a > i => Some(a - 1),
@@ -758,13 +776,16 @@ mod tests {
         assert!(l.screens.is_empty(), "a new session starts empty");
         l.screens
             .insert("Mac/B".into(), Placement::new([1.0, 1.0, -1.0], 1.0));
+        l.zones.push(Placement::new([0.0, 0.8, -0.5], 0.4));
         l.activate(0);
+        assert!(l.zones.is_empty(), "zones belong to their session");
         assert!(l.screens.contains_key("Mac/A") && !l.screens.contains_key("Mac/B"));
         l.activate(b);
         assert!(
             l.screens.contains_key("Mac/B"),
             "switching back keeps its screens"
         );
+        assert_eq!(l.zones.len(), 1, "and its zones");
         l.delete_session(0);
         assert_eq!(l.active, Some(0));
         assert_eq!(l.sessions[0].name, "Session 2");

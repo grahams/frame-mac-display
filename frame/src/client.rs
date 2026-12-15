@@ -26,6 +26,7 @@ use crate::codec::{self, Codec, Decoder};
 use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
+use crate::peek::{self, RoomView, Zone, ZoneAction};
 
 const BAR_PX: (u32, u32) = (1176, 72);
 const BAR_W_M: f32 = 0.575;
@@ -1767,6 +1768,15 @@ fn show(
     // yet, it goes there as soon as it is.
     let mut menu = Menu::new(&vr, Menu::default_place(vr.hmd_pose().as_ref()))?;
     let mut menu_placed = vr.hmd_pose().is_some();
+    // Peek zones: built for the active session (rebuilt when it changes).
+    let room_view = RoomView::start();
+    let mut zones: Vec<Zone> = Vec::new();
+    let mut zones_for: Option<Option<usize>> = None;
+    let mut zone_serial: u64 = 0;
+    let mut peek_page = false;
+    // Looking at a zone (since when), looking away (since when), and Room View asked on.
+    let (mut look_since, mut away_since) = (None::<Instant>, None::<Instant>);
+    let mut peeking = false;
     unsafe {
         libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t);
     }
@@ -2157,6 +2167,79 @@ fn show(
                     }
                 }
             }
+            // Peek zones: the active session's, shown while peek is on.
+            if zones_for != Some(layouts.active) {
+                for z in zones.drain(..) {
+                    z.destroy(&vr);
+                }
+                for &p in &layouts.zones {
+                    zone_serial += 1;
+                    match Zone::new(&vr, zone_serial, p) {
+                        Ok(z) => zones.push(z),
+                        Err(e) => warn!("peek zone: {e:#}"),
+                    }
+                }
+                zones_for = Some(layouts.active);
+            }
+            let mut remove_zone = None;
+            for (i, z) in zones.iter_mut().enumerate() {
+                z.set_shown(&vr, layouts.peek);
+                if !layouts.peek {
+                    continue;
+                }
+                match z.handle(&vr, frame_dt) {
+                    ZoneAction::Changed => {
+                        if let Some(l) = layouts.zones.get_mut(i) {
+                            *l = z.place;
+                        }
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    ZoneAction::Remove => remove_zone = Some(i),
+                    ZoneAction::None => {}
+                }
+                if z.dragging()
+                    && let Some(l) = layouts.zones.get_mut(i)
+                {
+                    *l = z.place;
+                }
+            }
+            if let Some(i) = remove_zone {
+                zones.remove(i).destroy(&vr);
+                if i < layouts.zones.len() {
+                    layouts.zones.remove(i);
+                }
+                info!("peek zone removed ({} left)", layouts.zones.len());
+                dirty_since.get_or_insert(Instant::now());
+            }
+            // Looking at a zone for a moment turns Room View on; looking away for a moment
+            // turns it off (only if a peek turned it on). Not while the dashboard is open.
+            let looking = layouts.peek
+                && !zones.is_empty()
+                && !vr.dashboard_visible()
+                && vr.hmd_pose().is_some_and(|h| {
+                    let (eye, dir) = peek::gaze(&h);
+                    zones
+                        .iter()
+                        .any(|z| peek::looks_at(eye, dir, &z.place, peek::GAZE_MARGIN_M))
+                });
+            if looking {
+                away_since = None;
+                let t = *look_since.get_or_insert(Instant::now());
+                if !peeking && t.elapsed() >= Duration::from_millis(300) {
+                    room_view.peek();
+                    peeking = true;
+                }
+            } else {
+                look_since = None;
+                if peeking {
+                    let t = *away_since.get_or_insert(Instant::now());
+                    if t.elapsed() >= Duration::from_millis(600) {
+                        room_view.unpeek();
+                        peeking = false;
+                        away_since = None;
+                    }
+                }
+            }
             // The menu panel.
             let mut want_connect = false;
             // a session picked on the Mac: like tapping it in the menu
@@ -2185,6 +2268,43 @@ fn show(
                     MenuEvent::Tap(Hit::Back) => {
                         settings_page = false;
                         presets_page = false;
+                        peek_page = false;
+                    }
+                    MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
+                    MenuEvent::Tap(Hit::PeekToggle) => {
+                        layouts.peek = !layouts.peek;
+                        info!("peek zones {}", if layouts.peek { "on" } else { "off" });
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::AddZone) => {
+                        // zones belong to a session: start one if there's none yet
+                        if layouts.active.is_none() {
+                            let i = layouts.new_session();
+                            sel_session = Some(i);
+                        }
+                        let p = peek::new_zone(vr.hmd_pose().as_ref(), layouts.zones.len());
+                        layouts.zones.push(p);
+                        layouts.peek = true;
+                        if zones_for == Some(layouts.active) {
+                            zone_serial += 1;
+                            match Zone::new(&vr, zone_serial, p) {
+                                Ok(z) => zones.push(z),
+                                Err(e) => warn!("peek zone: {e:#}"),
+                            }
+                        }
+                        info!("peek zone added ({} now)", layouts.zones.len());
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::ZonesToMe) => {
+                        let hmd = vr.hmd_pose();
+                        for (i, z) in zones.iter_mut().enumerate() {
+                            z.set_place(&vr, peek::new_zone(hmd.as_ref(), i));
+                            if let Some(l) = layouts.zones.get_mut(i) {
+                                *l = z.place;
+                            }
+                        }
+                        info!("peek zones brought to you");
+                        dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::Presets) => presets_page = true,
                     MenuEvent::Tap(Hit::Preset(i)) => {
@@ -2379,6 +2499,9 @@ fn show(
                     for s in screens.iter_mut() {
                         s.retheme(&vr);
                     }
+                    for z in zones.iter_mut() {
+                        z.retheme(&vr);
+                    }
                 }
             }
             if vr.is_hover_target(menu.overlay) || menu.dragging() {
@@ -2390,6 +2513,10 @@ fn show(
                 bat = battery();
             }
             let view = View {
+                peek_page,
+                peek: layouts.peek,
+                zones: layouts.zones.len(),
+                peek_problem: room_view.problem(),
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
                 host: sel_host
@@ -2434,11 +2561,13 @@ fn show(
             let busy = menu.dragging()
                 || group.is_some()
                 || icon_drag.is_some()
+                || zones.iter().any(Zone::dragging)
                 || screens
                     .iter()
                     .any(|s| s.drag.is_some() || s.group_device.is_some());
             let on_ours = vr.is_hover_target(menu.overlay)
                 || vr.is_hover_target(stash)
+                || zones.iter().any(|z| z.hovered(&vr))
                 || screens
                     .iter()
                     .any(|s| vr.is_hover_target(s.overlay) || vr.is_hover_target(s.bar));
@@ -2547,6 +2676,11 @@ fn show(
         s.destroy(&vr, &gpu);
     }
     vr.destroy_overlay(stash);
+    for z in zones.drain(..) {
+        z.destroy(&vr);
+    }
+    // a peek that turned Room View on turns it off again
+    room_view.stop();
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);
     if dirty_since.is_some() {

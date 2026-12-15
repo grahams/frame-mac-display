@@ -15,6 +15,8 @@ mod menu;
 #[cfg(target_os = "linux")]
 mod openvr;
 #[cfg(target_os = "linux")]
+mod peek;
+#[cfg(target_os = "linux")]
 mod play;
 #[cfg(target_os = "linux")]
 mod v4l2;
@@ -35,10 +37,12 @@ fn main() -> Result<()> {
         Some("play") => play::run(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("connect") => client::run(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("peek") => peek::run_test(&args[1..]),
         Some("launch") => launch(),
         _ => {
             eprintln!(
-                "frame-display {}\n\nUsage:\n  frame-display launch\n      What the SteamVR dashboard entry runs: start the screens (the frame-display\n      service), or close them if they are already open.\n  frame-display connect [MAC] [--width-m M] [--dist M] [--seconds N] [--snapshot FILE.ppm]\n      Show the Mac's displays as screens around you. Finds the Mac on the network\n      (Frame Display must be running on it) unless an address is given.\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).",
+                "frame-display {}\n\nUsage:\n  frame-display launch\n      What the SteamVR dashboard entry runs: start the screens (the frame-display\n      service), or close them if they are already open.\n  frame-display connect [MAC] [--width-m M] [--dist M] [--seconds N] [--snapshot FILE.ppm]\n      Show the Mac's displays as screens around you. Finds the Mac on the network\n      (Frame Display must be running on it) unless an address is given.\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).\n  frame-display peek [on|off]\n      Read Room View's state through the SteamVR dashboard bar (Steam's debug port),\n      or switch it on or off. What peek zones use.",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

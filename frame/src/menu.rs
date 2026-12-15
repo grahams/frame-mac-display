@@ -143,6 +143,13 @@ pub struct View {
     pub theme: String,
     /// The headset's battery: percent, and whether it's charging (shown when folded).
     pub battery: Option<(u8, bool)>,
+    /// The peek zones page.
+    pub peek_page: bool,
+    /// Peek zones on, and how many the session has.
+    pub peek: bool,
+    pub zones: usize,
+    /// Why Room View can't be switched (Steam's debug port, the dashboard), if it can't.
+    pub peek_problem: Option<String>,
 }
 
 /// Something on the panel that can be tapped.
@@ -173,6 +180,11 @@ pub enum Hit {
     Presets,
     Preset(usize),
     PresetOff,
+    /// Open the peek zones page; switch them on/off; add one; bring them all in front of you.
+    PeekPage,
+    PeekToggle,
+    AddZone,
+    ZonesToMe,
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -253,7 +265,9 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     hits.push(((inner.0, y, inner.1, y + HEADER_H), Hit::Header));
     y += HEADER_H + 22.0;
 
-    if !v.collapsed && v.presets {
+    if !v.collapsed && v.peek_page {
+        peek_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed && v.presets {
         presets_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
     } else if !v.collapsed && v.settings {
         settings_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
@@ -379,6 +393,23 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
             .map_or("By hand", |i| crate::layout::Preset::ALL[i].name());
         let cw = text.width(cur, 20.0);
         labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
+        labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
+        y += ROW_H + ROW_GAP;
+        // peek zones
+        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
+        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::PeekPage));
+        labels.push((inner.0 + 20.0, y + 39.0, "Peek zones".into(), 26.0, INK));
+        let cur = if !v.peek {
+            "Off".to_string()
+        } else {
+            match v.zones {
+                0 => "None yet".into(),
+                1 => "1 zone".into(),
+                n => format!("{n} zones"),
+            }
+        };
+        let cw = text.width(&cur, 20.0);
+        labels.push((inner.1 - 56.0 - cw, y + 37.0, cur, 20.0, GREY));
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP;
         // settings
@@ -544,6 +575,101 @@ fn presets_page(
         GREY,
     ));
     *y += 70.0;
+    let bh = 74.0;
+    chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
+    hits.push(((inner.0, *y, inner.1, *y + bh), Hit::Back));
+    let bw = text.width("Back", 32.0);
+    labels.push((
+        (inner.0 + inner.1) / 2.0 - bw / 2.0,
+        *y + 49.0,
+        "Back".into(),
+        32.0,
+        INK,
+    ));
+    *y += bh + 6.0;
+}
+
+/// The peek zones page: on/off, add one, bring them to you.
+fn peek_page(
+    text: &Text,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "PEEK ZONES".into(), 20.0, GREY));
+    *y += 36.0;
+    let mut row = |chips: &mut Vec<Chip>,
+                   hits: &mut Vec<(Rect, Hit)>,
+                   labels: &mut Vec<Label>,
+                   name: &str,
+                   value: &str,
+                   on: bool,
+                   hit: Hit| {
+        chips.push((
+            inner.0,
+            *y,
+            inner.1,
+            *y + ROW_H,
+            14.0,
+            if on { MINT } else { WHITE },
+        ));
+        hits.push(((inner.0, *y, inner.1, *y + ROW_H), hit));
+        labels.push((inner.0 + 20.0, *y + 38.0, name.into(), 24.0, INK));
+        if !value.is_empty() {
+            let w = text.width(value, 22.0);
+            labels.push((inner.1 - 20.0 - w, *y + 37.0, value.into(), 22.0, INK));
+        }
+        *y += ROW_H + ROW_GAP;
+    };
+    row(
+        chips,
+        hits,
+        labels,
+        "Peek zones",
+        if v.peek { "On" } else { "Off" },
+        v.peek,
+        Hit::PeekToggle,
+    );
+    row(
+        chips,
+        hits,
+        labels,
+        "+  Add a zone",
+        "",
+        false,
+        Hit::AddZone,
+    );
+    if v.zones > 0 {
+        row(
+            chips,
+            hits,
+            labels,
+            "Bring zones to me",
+            "",
+            false,
+            Hit::ZonesToMe,
+        );
+    }
+    let mut note = |s: &str, col: [f32; 3]| {
+        labels.push((
+            inner.0 + 6.0,
+            *y + 22.0,
+            text.fit(s, 19.0, inner.1 - inner.0 - 12.0),
+            19.0,
+            col,
+        ));
+        *y += 26.0;
+    };
+    note("Put a zone over your keyboard or mouse.", GREY);
+    note("Look at it and the room shows (Room View).", GREY);
+    note("Its bar: size, move, shape, × to remove.", GREY);
+    if let Some(p) = &v.peek_problem {
+        note(&format!("Can't switch Room View: {p}"), [200.0, 60.0, 70.0]);
+    }
+    *y += 14.0;
     let bh = 74.0;
     chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
     hits.push(((inner.0, *y, inner.1, *y + bh), Hit::Back));
@@ -909,6 +1035,10 @@ mod tests {
             headset_only: true,
             theme: "Auto (light)".into(),
             battery: Some((46, false)),
+            peek_page: false,
+            peek: true,
+            zones: 2,
+            peek_problem: None,
         }
     }
 
@@ -919,7 +1049,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
-        assert!(has(Hit::Close));
+        assert!(has(Hit::Close) && has(Hit::PeekPage));
         assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
         assert!(has(Hit::Delete(0)), "other sessions can be deleted");
         assert!(!has(Hit::Delete(1)), "not the one in use");
@@ -940,6 +1070,19 @@ mod tests {
                 && has(Hit::Autostart)
                 && has(Hit::Back)
         );
+        // peek zones page
+        let mut v = view();
+        v.peek_page = true;
+        v.peek_problem = Some("Steam's debug port isn't open".into());
+        let (_, _, hits) = render(&t, &v);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::PeekToggle) && has(Hit::AddZone) && has(Hit::ZonesToMe) && has(Hit::Back));
+        v.zones = 0;
+        let (_, _, hits) = render(&t, &v);
+        assert!(
+            !hits.iter().any(|(_, h)| *h == Hit::ZonesToMe),
+            "nothing to bring"
+        );
         if let Ok(p) = std::env::var("MENU_PPM") {
             let mut v2 = view();
             v2.conn = Conn::Idle;
@@ -948,7 +1091,12 @@ mod tests {
             v3.presets = true;
             let mut v4 = view();
             v4.collapsed = true;
-            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4].iter().enumerate() {
+            let mut v5 = view();
+            v5.peek_page = true;
+            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4, v5]
+                .iter()
+                .enumerate()
+            {
                 art::set_dark(k >= 3);
                 let (img, h, _) = render(&t, vv);
                 let mut out = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
