@@ -268,54 +268,66 @@ mod tests {
     }
 }
 
-/// Tooltip labels, one row each in `tooltips.mask` (rendered by
-/// packaging/icon/make_tooltips.py, same order).
-pub const TIP_PX: (u32, u32) = (420, 64);
-pub const TIPS: usize = 11;
+/// Tooltip labels, one row each in the tooltip sheet, in this order.
+pub const TIP_PX: (u32, u32) = (900, 64);
+pub const TIPS: usize = 12;
 pub mod tip {
     pub const SMALLER: usize = 0;
     pub const BIGGER: usize = 1;
     pub const MOVE: usize = 2;
     pub const TURN: usize = 3;
-    pub const CURVE: usize = 4;
+    pub const RESET: usize = 4;
     pub const MOVE_ALL: usize = 5;
     pub const TUCK: usize = 6;
     pub const ROTATE: usize = 7;
     pub const ADD: usize = 8;
     pub const REMOVE: usize = 9;
     pub const STICK: usize = 10;
+    /// Under the button's own tooltip: what the thumbstick does on the bar.
+    pub const HINT: usize = 11;
 }
-static TIP_MASK: &[u8] = include_bytes!("../assets/tooltips.mask");
+const TIP_LABELS: [&str; TIPS] = [
+    "Smaller",
+    "Bigger",
+    "Hold to move",
+    "Hold to turn",
+    "Reset to the preset",
+    "Move all screens",
+    "Tuck screens away",
+    "Portrait / landscape",
+    "Add a display",
+    "Remove (tap twice)",
+    "Hold, then use stick",
+    "Thumbstick here: up/down resizes, left/right curves",
+];
 
 /// All tooltips as one image (rows of TIP_PX): white chips sized to their text, black
 /// outline and hard shadow, black text.
 pub fn tooltip_sheet() -> Vec<u8> {
     let (w, h) = TIP_PX;
-    let (shadow, border) = (6.0, 4.0);
+    let (shadow, border, px) = (6.0, 4.0, 30.0);
+    let text = crate::menu::Text::new();
     let mut chips = Vec::new();
-    for r in 0..TIPS as u32 {
-        let row = &TIP_MASK[(r * h * w) as usize..((r + 1) * h * w) as usize];
-        let cols = (0..w).filter(|&x| (0..h).any(|y| row[(y * w + x) as usize] > 0));
-        let (x0, x1) = cols.fold((w, 0), |(a, b), x| (a.min(x), b.max(x)));
-        let y0 = (r * h) as f32;
+    let mut at = Vec::new();
+    for (r, label) in TIP_LABELS.iter().enumerate() {
+        let tw = text.width(label, px);
+        let x0 = ((w as f32 - tw) / 2.0).round();
+        let y0 = (r as u32 * h) as f32;
         chips.push((
-            x0 as f32 - 20.0,
+            x0 - 20.0,
             y0 + 3.0,
-            x1 as f32 + 20.0,
+            x0 + tw + 20.0,
             y0 + h as f32 - shadow - 3.0,
             14.0,
             WHITE,
         ));
+        // the baseline sits so the capitals are centred on the chip
+        at.push((x0, y0 + (h as f32 - shadow) / 2.0 + 11.0));
     }
     let mut img = paint(w, h * TIPS as u32, &chips, &[], shadow, border);
     let ink = ink_on(Some(WHITE));
-    for (i, &m) in TIP_MASK.iter().enumerate() {
-        if m > 0 {
-            let k = m as f32 / 255.0;
-            for c in 0..3 {
-                img[i * 4 + c] = (img[i * 4 + c] as f32 * (1.0 - k) + ink[c] * k) as u8;
-            }
-        }
+    for (label, (x, base)) in TIP_LABELS.iter().zip(at) {
+        text.draw(&mut img, w, x, base, label, px, ink);
     }
     img
 }
@@ -324,10 +336,10 @@ pub fn tooltip_sheet() -> Vec<u8> {
 mod tip_tests {
     #[test]
     fn tooltips_draw() {
-        assert_eq!(
-            super::TIP_MASK.len(),
-            (super::TIP_PX.0 * super::TIP_PX.1) as usize * super::TIPS
-        );
+        let w = crate::menu::Text::new();
+        for l in super::TIP_LABELS {
+            assert!(w.width(l, 30.0) + 48.0 < super::TIP_PX.0 as f32, "{l} fits");
+        }
         let img = super::tooltip_sheet();
         if let Ok(p) = std::env::var("TIP_PPM") {
             let (w, h) = (super::TIP_PX.0, super::TIP_PX.1 * super::TIPS as u32);

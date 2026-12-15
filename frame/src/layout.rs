@@ -484,6 +484,9 @@ pub struct Session {
     /// Arranged by a preset (kept arranged as screens come and go), or by hand.
     #[serde(default)]
     pub preset: Option<Preset>,
+    /// The preset last picked (the bars' reset button uses it after hand arranging).
+    #[serde(default)]
+    pub last_preset: Option<Preset>,
     /// Where the menu was left in this session (it goes there once connected).
     #[serde(default)]
     pub menu: Option<Placement>,
@@ -527,6 +530,9 @@ pub struct Layouts {
     /// The active session's preset (None: arranged by hand).
     #[serde(default)]
     pub preset: Option<Preset>,
+    /// The active session's last picked preset.
+    #[serde(default)]
+    pub last_preset: Option<Preset>,
     /// "auto" (the Mac's, else the headset's, else the time of day), "light" or "dark".
     #[serde(default = "auto")]
     pub theme: String,
@@ -582,6 +588,7 @@ impl Default for Layouts {
             menu: None,
             theme: auto(),
             preset: None,
+            last_preset: None,
             zones: Vec::new(),
             peek: true,
             zone_outlines: true,
@@ -640,6 +647,7 @@ impl Layouts {
         if let Some(i) = self.active {
             self.sessions[i].screens = self.screens.clone();
             self.sessions[i].preset = self.preset;
+            self.sessions[i].last_preset = self.last_preset;
             self.sessions[i].menu = self.menu;
             self.sessions[i].zones = self.zones.clone();
         }
@@ -651,6 +659,7 @@ impl Layouts {
         self.active = Some(i);
         self.screens = self.sessions[i].screens.clone();
         self.preset = self.sessions[i].preset;
+        self.last_preset = self.sessions[i].last_preset;
         self.zones = self.sessions[i].zones.clone();
         if self.sessions[i].menu.is_some() {
             self.menu = self.sessions[i].menu;

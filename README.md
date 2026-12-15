@@ -108,7 +108,7 @@ or the app quits.
 - **Open at Login, Show Log.**
 
 **In VR,** point the laser at a screen to use it as a mouse (trigger clicks, the thumbstick
-scrolls). Under each screen is its control bar, faded almost to nothing until you point at it. Point at a button to see what it does. Its buttons, from left to right:
+scrolls). Under each screen is its control bar, faded almost to nothing until you point at it. Point at a button to see what it does; under that, a hint shows the thumbstick on the bar: up/down resizes, left/right curves. Its buttons, from left to right:
 
 | Button | What it does |
 | --- | --- |
@@ -116,7 +116,7 @@ scrolls). Under each screen is its control bar, faded almost to nothing until yo
 | **Grip** (long lavender bar) | Hold and move the screen. It turns with your controller. |
 | **Turn** (aqua) | Hold to turn the screen in place. |
 | **Stick move** (sage) | Hold the trigger on it, then push the thumbstick: left/right slides the screen around you, up/down raises or lowers it. |
-| **Curve** (orchid) | Flat → slight → medium → strong. Thumbstick left/right on the bar fine-tunes. |
+| **Reset** (orchid, a 2×2 grid) | Lays every screen out again with the preset that's set, or the last one you picked (Wrap around if none). |
 | **Move all** (sky) | Hold to move every screen together. Tap twice to lay them out in a neat row. |
 | **Tuck away** (lavender) | Every screen hides; a small icon stays where the button was. Tap the icon to bring them back exactly where they were; hold and drag it to move it. |
 | **Rotate** (peach) | Portrait / landscape (virtual displays). |

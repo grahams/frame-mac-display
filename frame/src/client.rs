@@ -30,20 +30,18 @@ use crate::peek::{self, RoomView, Zone, ZoneAction};
 
 const BAR_PX: (u32, u32) = (1176, 72);
 const BAR_W_M: f32 = 0.575;
-/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
+/// Bar layout (pixels across): [ − ][ + ]  ═══ grip ═══  [ turn ][ bars ][ reset ][ move all ][ tuck away ][ rotate ][ add ][ × ]
 const ZONE_MINUS: (f32, f32) = (0.0, 84.0);
 const ZONE_PLUS: (f32, f32) = (92.0, 176.0);
 const ZONE_GRIP: (f32, f32) = (188.0, 428.0);
 const ZONE_TURN: (f32, f32) = (440.0, 524.0);
 const ZONE_STICK: (f32, f32) = (532.0, 616.0);
-const ZONE_CURVE: (f32, f32) = (624.0, 708.0);
+const ZONE_RESET: (f32, f32) = (624.0, 708.0);
 const ZONE_ALL: (f32, f32) = (716.0, 800.0);
 const ZONE_STASH: (f32, f32) = (808.0, 892.0);
 const ZONE_ROTATE: (f32, f32) = (900.0, 984.0);
 const ZONE_ADD: (f32, f32) = (992.0, 1076.0);
 const ZONE_REMOVE: (f32, f32) = (1084.0, 1168.0);
-/// Curve button steps (OpenVR curvature: the fraction of a circle the screen would span).
-const CURVE_STEPS: [f32; 4] = [0.0, 0.08, 0.16, 0.25];
 /// Size readout: shown this long after the last resize.
 const SIZE_SHOWN_FOR: Duration = Duration::from_millis(1500);
 const SIZE_CELL_W_M: f32 = 0.05;
@@ -546,6 +544,8 @@ struct Screen {
     tip_want: Option<usize>,
     tip_shown: Option<usize>,
     tip: Option<OverlayHandle>,
+    /// The thumbstick hint, centred under the button's tooltip (same sheet).
+    hint: Option<OverlayHandle>,
     /// Size readout (diagonal in inches): four cells of the digit sheet, shown while resizing.
     /// Created on the first resize, so connecting doesn't upload them for every screen.
     size_cells: Option<[OverlayHandle; 4]>,
@@ -559,7 +559,7 @@ struct Screen {
 
 /// The bar under each screen, in the app's neobrutalist style (palette shared with the icon):
 /// chunky soft-coloured chips with thick black outlines and hard shadows.
-///   [ − ][ + ]  ═══ grip ═══  [ turn ][ curve ][ move all ][ bars ][ tuck away ][ rotate ][ add ][ × ]
+///   [ − ][ + ]  ═══ grip ═══  [ turn ][ bars ][ reset ][ move all ][ tuck away ][ rotate ][ add ][ × ]
 /// `removable`: draw rotate and ×, only for virtual displays. `armed`: × shows a check (tap to confirm).
 /// The tooltip for the bar button under `x` (bar pixels), if any.
 fn tip_for(x: f32, removable: bool) -> Option<usize> {
@@ -575,8 +575,8 @@ fn tip_for(x: f32, removable: bool) -> Option<usize> {
         tip::TURN
     } else if within(ZONE_STICK) {
         tip::STICK
-    } else if within(ZONE_CURVE) {
-        tip::CURVE
+    } else if within(ZONE_RESET) {
+        tip::RESET
     } else if within(ZONE_ALL) {
         tip::MOVE_ALL
     } else if within(ZONE_STASH) {
@@ -600,7 +600,7 @@ fn tip_zone_mid(k: usize) -> f32 {
         tip::BIGGER => ZONE_PLUS,
         tip::MOVE => ZONE_GRIP,
         tip::TURN => ZONE_TURN,
-        tip::CURVE => ZONE_CURVE,
+        tip::RESET => ZONE_RESET,
         tip::STICK => ZONE_STICK,
         tip::MOVE_ALL => ZONE_ALL,
         tip::TUCK => ZONE_STASH,
@@ -628,7 +628,7 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         (ZONE_PLUS, WHITE, 14.0),
         (ZONE_GRIP, LAVENDER, 32.0),
         (ZONE_TURN, [170.0, 232.0, 226.0], 14.0),
-        (ZONE_CURVE, [238.0, 204.0, 250.0], 14.0),
+        (ZONE_RESET, [238.0, 204.0, 250.0], 14.0),
         (ZONE_STICK, [196.0, 226.0, 178.0], 14.0),
         (ZONE_ALL, SKY, 14.0),
         (ZONE_STASH, LAVENDER, 14.0),
@@ -686,18 +686,16 @@ fn bar_image(removable: bool, armed: bool) -> Vec<u8> {
         line(p.0, p.1, p.0 - ux - uy * 0.8, p.1 - uy + ux * 0.8, 2.5);
         line(p.0, p.1, p.0 - ux + uy * 0.8, p.1 - uy - ux * 0.8, 2.5);
     }
-    // curve: a curved monitor seen from above, on its stand
-    let kx = mid(ZONE_CURVE);
-    let arc = |x: f32| cy - 2.0 - 0.018 * (x - kx).powi(2) + 10.0;
-    for k in 0..12 {
-        let (x0, x1) = (
-            kx - 26.0 + k as f32 * 52.0 / 12.0,
-            kx - 26.0 + (k + 1) as f32 * 52.0 / 12.0,
-        );
-        line(x0, arc(x0) - 10.0, x1, arc(x1) - 10.0, 3.5);
+    // reset to the preset: a tidy 2×2 grid of screens
+    let kx = mid(ZONE_RESET);
+    for (ox, oy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let (x0, x1) = (kx + ox * 12.0 - 9.0, kx + ox * 12.0 + 9.0);
+        let (y0, y1) = (cy + oy * 9.5 - 6.5, cy + oy * 9.5 + 6.5);
+        line(x0, y0, x1, y0, 2.5);
+        line(x1, y0, x1, y1, 2.5);
+        line(x1, y1, x0, y1, 2.5);
+        line(x0, y1, x0, y0, 2.5);
     }
-    line(kx, cy - 2.0, kx, cy + 13.0, 3.0);
-    line(kx - 11.0, cy + 15.0, kx + 11.0, cy + 15.0, 3.0);
     // move all: four-way arrows
     // thumbstick move: the stick's round top, with a little arrow on each side
     {
@@ -992,6 +990,8 @@ enum Action {
     RemoveDisplay,
     /// Rotate: portrait ↔ landscape.
     Rotate,
+    /// Reset: every screen back where the preset puts it.
+    Reset,
     /// Tuck-away button pressed / let go: every screen hides behind a restore icon that
     /// follows the controller and stays where it is dropped.
     StashPress,
@@ -1064,6 +1064,7 @@ impl Screen {
             tip_want: None,
             tip_shown: None,
             tip: None,
+            hint: None,
             size_cells: None,
             last_resize: None,
             scroll_in: 0.0,
@@ -1133,24 +1134,31 @@ impl Screen {
             return;
         }
         if want.is_some() && self.tip.is_none() {
-            let made = (|| -> Result<OverlayHandle> {
-                let h = vr.create_overlay(
-                    &format!("frame-mac-display.tip.{}", self.info.id),
-                    &format!("{} tooltip", self.info.name),
-                )?;
+            let made = (|| -> Result<(OverlayHandle, OverlayHandle)> {
+                let mut sheet = crate::art::tooltip_sheet();
                 let (tw, th) = crate::art::TIP_PX;
-                vr.set_width(h, tw as f32 * BAR_W_M / BAR_PX.0 as f32)?;
-                // uploaded once; each label is a row, picked with texture bounds
-                vr.set_raw_once(
-                    h,
-                    &mut crate::art::tooltip_sheet(),
-                    tw,
-                    th * crate::art::TIPS as u32,
-                )?;
-                Ok(h)
+                let mut make = |key: &str, name: &str| -> Result<OverlayHandle> {
+                    let h = vr.create_overlay(
+                        &format!("frame-mac-display.{key}.{}", self.info.id),
+                        &format!("{} {name}", self.info.name),
+                    )?;
+                    vr.set_width(h, tw as f32 * BAR_W_M / BAR_PX.0 as f32)?;
+                    // uploaded once; each label is a row, picked with texture bounds
+                    vr.set_raw_once(h, &mut sheet, tw, th * crate::art::TIPS as u32)?;
+                    Ok(h)
+                };
+                let tip = make("tip", "tooltip")?;
+                let hint = make("tiphint", "thumbstick hint")?;
+                let n = crate::art::TIPS as f32;
+                let k = crate::art::tip::HINT as f32;
+                vr.set_texture_bounds(hint, 0.0, k / n, 1.0, (k + 1.0) / n);
+                Ok((tip, hint))
             })();
             match made {
-                Ok(h) => self.tip = Some(h),
+                Ok((h, hint)) => {
+                    self.tip = Some(h);
+                    self.hint = Some(hint);
+                }
                 Err(e) => {
                     warn!("tooltip: {e:#}");
                     self.tip_want = None;
@@ -1170,8 +1178,18 @@ impl Screen {
                 let y = -(self.height_m() / 2.0 + 0.02 + bar_h + 0.008 + tip_h / 2.0);
                 let _ = vr.set_transform(h, &self.place.pose([x, y, 0.015]));
                 let _ = vr.show(h);
+                if let Some(hint) = self.hint {
+                    // the whole bar's thumbstick hint, centred under the tooltip
+                    let _ = vr.set_transform(hint, &self.place.pose([0.0, y - tip_h, 0.015]));
+                    let _ = vr.show(hint);
+                }
             }
-            None => vr.hide(h),
+            None => {
+                vr.hide(h);
+                if let Some(hint) = self.hint {
+                    vr.hide(hint);
+                }
+            }
         }
         self.tip_shown = want;
     }
@@ -1438,16 +1456,8 @@ impl Screen {
                     self.last_resize = Some(Instant::now());
                     let _ = self.apply_placement(vr);
                     action = action.max(Action::Changed);
-                } else if within(ZONE_CURVE) {
-                    // flat → slight → medium → strong → flat (from wherever the stick left it)
-                    let now = self.place.curvature;
-                    self.place.curvature = CURVE_STEPS
-                        .iter()
-                        .copied()
-                        .find(|&c| c > now + 0.01)
-                        .unwrap_or(0.0);
-                    let _ = self.apply_placement(vr);
-                    action = action.max(Action::Changed);
+                } else if within(ZONE_RESET) {
+                    action = action.max(Action::Reset);
                 } else if within(ZONE_ALL) {
                     self.group_device = Some(ev.trackedDeviceIndex);
                     action = action.max(Action::GroupGrab);
@@ -1594,14 +1604,11 @@ impl Screen {
             BADGE_PX,
         );
         self.upload_bar_if(vr, true);
-        if let Some(t) = self.tip {
+        let mut sheet = None;
+        for t in [self.tip, self.hint].into_iter().flatten() {
             let (tw, th) = crate::art::TIP_PX;
-            let _ = vr.set_raw_once(
-                t,
-                &mut crate::art::tooltip_sheet(),
-                tw,
-                th * crate::art::TIPS as u32,
-            );
+            let img = sheet.get_or_insert_with(crate::art::tooltip_sheet);
+            let _ = vr.set_raw_once(t, img, tw, th * crate::art::TIPS as u32);
         }
         if let Some(cells) = self.size_cells {
             let mut sheet = crate::art::digit_sheet();
@@ -1635,7 +1642,13 @@ impl Screen {
         vr.destroy_overlay(self.overlay);
         vr.destroy_overlay(self.bar);
         vr.destroy_overlay(self.badge);
-        for c in self.size_cells.into_iter().flatten().chain(self.tip) {
+        for c in self
+            .size_cells
+            .into_iter()
+            .flatten()
+            .chain(self.tip)
+            .chain(self.hint)
+        {
             vr.destroy_overlay(c);
         }
         self.conv.destroy(gpu);
@@ -2055,6 +2068,17 @@ fn show(
                     add_anchor = Some(screens[i].place);
                     let _ = ctl.send(ClientMsg::AddDisplay);
                 }
+                if action == Action::Reset {
+                    // back to the preset: the one set, else the last one picked
+                    let p = layouts
+                        .preset
+                        .or(layouts.last_preset)
+                        .unwrap_or(layout::Preset::Wrap);
+                    layouts.preset = Some(p);
+                    layouts.last_preset = Some(p);
+                    info!("screens reset to {p:?}");
+                    arrange = true;
+                }
                 if action == Action::Rotate
                     && rotate_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(4))
                 {
@@ -2341,6 +2365,7 @@ fn show(
                     MenuEvent::Tap(Hit::Presets) => presets_page = true,
                     MenuEvent::Tap(Hit::Preset(i)) => {
                         layouts.preset = layout::Preset::ALL.get(i).copied();
+                        layouts.last_preset = layouts.preset.or(layouts.last_preset);
                         info!("preset: {:?}", layouts.preset);
                         arrange = true;
                     }
