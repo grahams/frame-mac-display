@@ -266,9 +266,15 @@ impl Vr {
                 EVREventType_EVREventType_VREvent_StandingZeroPoseReset
                 | EVREventType_EVREventType_VREvent_SeatedZeroPoseReset
                 | EVREventType_EVREventType_VREvent_ChaperoneUniverseHasChanged => {
+                    let m = self.raw_to_standing().m;
                     tracing::info!(
-                        "SteamVR recentred (event {}); screens stay where they are",
-                        ev.eventType
+                        "SteamVR recentred (event {}); screens stay where they are; \
+                         raw->standing now [{:+.4} {:+.4} {:+.4}] yaw {:+.2}°",
+                        ev.eventType,
+                        m[0][3],
+                        m[1][3],
+                        m[2][3],
+                        m[0][2].atan2(m[2][2]).to_degrees()
                     )
                 }
                 _ => {}

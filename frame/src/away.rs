@@ -71,7 +71,36 @@ pub fn probe() -> Result<()> {
     let vr = Vr::init_overlay()?;
     let start = Instant::now();
     let mut last = i32::MIN;
-    while start.elapsed() < Duration::from_secs(60) {
+    let secs: u64 = std::env::var("PROBE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let mut last_r2s: Option<[f32; 4]> = None;
+    while start.elapsed() < Duration::from_secs(secs) {
+        // raw → standing: where the room-anchored standing space sits in raw space (offset in
+        // metres, yaw in degrees); printed when it shifts by over 2 mm or 0.1°
+        let m = vr.raw_to_standing().m;
+        let now = [
+            m[0][3],
+            m[1][3],
+            m[2][3],
+            m[0][2].atan2(m[2][2]).to_degrees(),
+        ];
+        let moved = last_r2s.is_none_or(|p| {
+            (0..3).map(|i| (now[i] - p[i]).powi(2)).sum::<f32>().sqrt() > 0.002
+                || (now[3] - p[3]).abs() > 0.1
+        });
+        if moved {
+            println!(
+                "{:6.1}s  raw->standing offset [{:+.4} {:+.4} {:+.4}] m  yaw {:+.2}°",
+                start.elapsed().as_secs_f32(),
+                now[0],
+                now[1],
+                now[2],
+                now[3]
+            );
+            last_r2s = Some(now);
+        }
         let l = vr.hmd_activity();
         if l != last {
             println!(
