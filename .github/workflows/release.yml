@@ -121,6 +121,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A newer push already landed: its own run releases everything (and GitHub refuses
+          # this token a tag on an older commit when workflow files changed since).
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on to $tip; leaving the release to that push"
+            exit 0
+          fi
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" \
             --title "Frame Display v$VERSION" \
             --notes-file packaging/RELEASE_NOTES.md --generate-notes
