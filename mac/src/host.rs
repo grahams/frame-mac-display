@@ -282,6 +282,21 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         }
         _ => bail!("expected Hello, got {hello:?}"),
     };
+    // Without Screen Recording, every ScreenCaptureKit call shows macOS's permission
+    // notification again, and the headset reconnects within a second of each failed session.
+    // So check quietly first, and send an error: the headset then backs off (up to 5 s) and
+    // shows why, and nothing touches ScreenCaptureKit until the app is reopened with it allowed.
+    if !capture::screen_recording_allowed() {
+        let why = capture::SCREEN_RECORDING_OFF;
+        app.set_status(|st| st.error = Some(why.into()));
+        let _ = net::send_msg(&mut tx, &HostMsg::Error(why.into())).await;
+        bail!("{why}");
+    }
+    app.set_status(|st| {
+        if st.error.as_deref() == Some(capture::SCREEN_RECORDING_OFF) {
+            st.error = None;
+        }
+    });
     info!("client: {hello:?}");
     net::send_msg(
         &mut tx,

@@ -22,6 +22,22 @@ use tracing::info;
 
 use crate::encode::Encoder;
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+/// Shown on the Mac's menu and in the headset while Screen Recording isn't allowed.
+pub const SCREEN_RECORDING_OFF: &str =
+    "Allow Screen Recording for Frame Display (Privacy & Security), then reopen it";
+
+/// True if Screen Recording is allowed for this app. Unlike ScreenCaptureKit, this never shows
+/// macOS's permission notification. macOS answers once per process, so a permission granted
+/// while the app runs only counts after it is reopened (macOS offers Quit & Reopen).
+pub fn screen_recording_allowed() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
 pub struct OutputIvars {
     encoder: Arc<Encoder>,
     start: std::time::Instant,
