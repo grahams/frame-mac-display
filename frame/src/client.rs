@@ -2226,10 +2226,10 @@ fn show(
                 dirty_since.get_or_insert(Instant::now());
             }
             // Looking at a zone for a moment turns Room View on; looking away for a moment
-            // turns it off (only if a peek turned it on). Not while the dashboard is open.
+            // turns it off (only if a peek turned it on). The dashboard being open doesn't
+            // matter: on the Frame it's open whenever you use desktop windows.
             let looking = layouts.peek
                 && !zones.is_empty()
-                && !vr.dashboard_visible()
                 && vr.hmd_pose().is_some_and(|h| {
                     let (eye, dir) = peek::gaze(&h);
                     zones

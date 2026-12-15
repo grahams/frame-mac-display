@@ -85,7 +85,7 @@ thumbstick while pointing at it to slide it (on a zone lying on the desk, up mov
 you). Look at a zone
 for a moment and Room View comes on, so you see the room there; look away and it goes off again
 (only if a zone turned it on). Zones are saved with each session, and **Bring zones to me** puts
-lost ones back in front of you. Not while the SteamVR dashboard is open.
+lost ones back in front of you.
 Room View is switched by pressing the dashboard's Room View button through Steam's local debug
 port (127.0.0.1:8080, open on the Frame). Test it with `frame-display peek` (shows the state) or
 `frame-display peek on|off`; `frame-display peek gaze` prints where you're looking relative to
