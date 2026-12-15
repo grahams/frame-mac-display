@@ -2,3 +2,4 @@
 *.hevc
 *.h265
 /dist
+__pycache__/

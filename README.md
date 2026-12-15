@@ -7,6 +7,10 @@ You can place each screen anywhere in the room and it stays there.
 There are two parts, both written in Rust: a menu bar app on the Mac (`mac/`) and a SteamVR overlay
 app on the headset (`frame/`), sharing a wire protocol (`crates/proto`).
 
+> Frame Display is an independent project. It is not made by, endorsed by or affiliated with
+> Valve or Apple. Steam, SteamVR and Steam Frame are trademarks of Valve; Mac and macOS are
+> trademarks of Apple.
+
 ## Install
 
 Get both downloads from the [latest release](../../releases/latest). The Mac app and the headset
@@ -50,6 +54,18 @@ Display**. It comes back by itself the next time SteamVR starts.
 - **Uninstall:** run the installer with `--uninstall`. Add `--purge` to forget the screen
   layout too. Remove the library entry in Steam (Manage → Remove non-Steam game).
 
+## Security: use it on a network you trust
+
+The connection between the headset and the Mac is encrypted, but **it isn't paired or
+authenticated yet**. Any device on the same network that runs the headset app can find your Mac
+and connect to it. It would then see the screens you share, and if you allowed Accessibility, it
+could also click and type on them. Until pairing exists:
+
+- Use Frame Display only on a network you trust (your home network, not a café, hotel, office or
+  dorm network).
+- On other networks, use **Turn Off** in the Mac's menu (the Mac then stops advertising itself and
+  refuses connections), or quit the app.
+
 Both devices need to be on the same network. For the smoothest picture, connect the Mac by
 Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
@@ -78,14 +94,19 @@ don't reach the app.
   *Light* or *Dark*.
 
 **Peek zones** (menu → **Peek zones**): see your real keyboard and mouse without taking the
-headset off. Add a zone and place it over your keyboard (or mouse). A zone is just a thin, faded
-outline until you point the laser at it; then it turns solid and shows its bar (− / + size, grip
-to move it, shape, × to remove: tap twice). Hold the trigger on the zone to carry it, or push the
-thumbstick while pointing at it to slide it (on a zone lying on the desk, up moves it away from
-you). Look at a zone
-for a moment and Room View comes on, so you see the room there; look away and it goes off again
-(only if a zone turned it on). Zones are saved with each session, and **Bring zones to me** puts
-lost ones back in front of you.
+headset off. Add a zone and place it over your keyboard (or mouse). Point the laser at a zone to
+work on it: four curved handles appear at its corners and a × below it.
+- **Move it:** hold the trigger on the zone and it moves and turns with your hand, like holding a
+  tablet; let go to drop it at that angle. While you hold it, the thumbstick pushes it further
+  away or pulls it closer. Without holding, the thumbstick slides it (on a zone lying on the
+  desk, up moves it away from you).
+- **Resize it:** pull a corner handle; the opposite corner stays put.
+- **Remove it:** tap × twice.
+
+Look at a zone for a moment and Room View comes on, so you see the room; look away and it goes
+off again (only if a zone turned it on). While Room View is on, each zone shows a faint outline
+(the **Outlines** setting turns it off). Zones are saved with each session, and **Bring zones to
+me** puts lost ones back in front of you.
 Room View is switched by pressing the dashboard's Room View button through Steam's local debug
 port (127.0.0.1:8080, open on the Frame). Test it with `frame-display peek` (shows the state) or
 `frame-display peek on|off`; `frame-display peek gaze` prints where you're looking relative to
@@ -166,4 +187,11 @@ start a new series. Put `[skip release]` in a commit's first line to push withou
 
 ## License
 
-MIT. `frame/openvr/` contains Valve's OpenVR C header (BSD-3-Clause, see its LICENSE).
+MIT (see `LICENSE`). Bundled third-party files keep their own licences:
+- `frame/openvr/`: Valve's OpenVR C header (BSD-3-Clause, see its LICENSE).
+- `frame/assets/NotoSans-Bold.ttf`: Noto Sans (SIL Open Font License, see
+  `NotoSans-LICENSE.txt`).
+- `frame/v4l2-headers/`: Linux kernel UAPI headers (GPL-2.0 WITH Linux-syscall-note, see its
+  README).
+- `frame/camgrab/vendor/`: code from Frametop and FrameEyeCameraFeed (MIT, see the LICENSE
+  files there).
