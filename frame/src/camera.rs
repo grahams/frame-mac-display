@@ -549,7 +549,30 @@ pub fn run_test(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        _ => bail!("usage: frame-display camera snap [FILE.ppm] | lens"),
+        // SteamVR settings, for tests that must put them back (int settings only)
+        Some("vrsetting") => {
+            let vr = crate::openvr::Vr::init_overlay()?;
+            let s = vr.settings;
+            match (
+                args.get(1).map(String::as_str),
+                args.get(2),
+                args.get(3),
+                args.get(4),
+            ) {
+                (Some("get"), Some(sec), Some(key), None) => println!("{}", s.get_i32(sec, key)?),
+                (Some("set"), Some(sec), Some(key), Some(v)) => s.set_i32(sec, key, v.parse()?)?,
+                (Some("remove"), Some(sec), Some(key), None) => s.remove(sec, key)?,
+                (Some("getb"), Some(sec), Some(key), None) => println!("{}", s.get_bool(sec, key)?),
+                (Some("setb"), Some(sec), Some(key), Some(v)) => {
+                    s.set_bool(sec, key, v == "true")?
+                }
+                _ => bail!(
+                    "usage: frame-display camera vrsetting get|set|remove SECTION KEY [VALUE]"
+                ),
+            }
+            Ok(())
+        }
+        _ => bail!("usage: frame-display camera snap [FILE.ppm] | lens | vrsetting ..."),
     }
 }
 

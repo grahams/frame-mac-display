@@ -43,6 +43,71 @@ pub struct Vr {
     pub system: &'static VR_IVRSystem_FnTable,
     pub overlay: &'static VR_IVROverlay_FnTable,
     pub compositor: &'static VR_IVRCompositor_FnTable,
+    pub settings: &'static SettingsTable,
+}
+
+/// `IVRSettings_003`'s function table (openvr_capi.h; the generated bindings leave it out).
+#[repr(C)]
+pub struct SettingsTable {
+    error_name: unsafe extern "C" fn(i32) -> *mut c_char,
+    set_bool: unsafe extern "C" fn(*mut c_char, *mut c_char, bool, *mut i32),
+    set_int32: unsafe extern "C" fn(*mut c_char, *mut c_char, i32, *mut i32),
+    set_float: unsafe extern "C" fn(*mut c_char, *mut c_char, f32, *mut i32),
+    set_string: unsafe extern "C" fn(*mut c_char, *mut c_char, *mut c_char, *mut i32),
+    get_bool: unsafe extern "C" fn(*mut c_char, *mut c_char, *mut i32) -> bool,
+    get_int32: unsafe extern "C" fn(*mut c_char, *mut c_char, *mut i32) -> i32,
+    get_float: unsafe extern "C" fn(*mut c_char, *mut c_char, *mut i32) -> f32,
+    get_string: unsafe extern "C" fn(*mut c_char, *mut c_char, *mut c_char, u32, *mut i32),
+    remove_section: unsafe extern "C" fn(*mut c_char, *mut i32),
+    remove_key: unsafe extern "C" fn(*mut c_char, *mut c_char, *mut i32),
+}
+
+impl SettingsTable {
+    fn check(&self, e: i32, what: &str) -> Result<()> {
+        if e == 0 {
+            return Ok(());
+        }
+        let name = unsafe { CStr::from_ptr((self.error_name)(e)) }.to_string_lossy();
+        bail!("{what}: {name} ({e})")
+    }
+
+    pub fn get_i32(&self, section: &str, key: &str) -> Result<i32> {
+        let (s, k) = (CString::new(section)?, CString::new(key)?);
+        let mut e = 0;
+        let v = unsafe { (self.get_int32)(s.as_ptr() as *mut _, k.as_ptr() as *mut _, &mut e) };
+        self.check(e, &format!("get {section}/{key}"))?;
+        Ok(v)
+    }
+
+    pub fn set_i32(&self, section: &str, key: &str, v: i32) -> Result<()> {
+        let (s, k) = (CString::new(section)?, CString::new(key)?);
+        let mut e = 0;
+        unsafe { (self.set_int32)(s.as_ptr() as *mut _, k.as_ptr() as *mut _, v, &mut e) };
+        self.check(e, &format!("set {section}/{key}"))
+    }
+
+    pub fn get_bool(&self, section: &str, key: &str) -> Result<bool> {
+        let (s, k) = (CString::new(section)?, CString::new(key)?);
+        let mut e = 0;
+        let v = unsafe { (self.get_bool)(s.as_ptr() as *mut _, k.as_ptr() as *mut _, &mut e) };
+        self.check(e, &format!("get {section}/{key}"))?;
+        Ok(v)
+    }
+
+    pub fn set_bool(&self, section: &str, key: &str, v: bool) -> Result<()> {
+        let (s, k) = (CString::new(section)?, CString::new(key)?);
+        let mut e = 0;
+        unsafe { (self.set_bool)(s.as_ptr() as *mut _, k.as_ptr() as *mut _, v, &mut e) };
+        self.check(e, &format!("set {section}/{key}"))
+    }
+
+    /// Back to SteamVR's default.
+    pub fn remove(&self, section: &str, key: &str) -> Result<()> {
+        let (s, k) = (CString::new(section)?, CString::new(key)?);
+        let mut e = 0;
+        unsafe { (self.remove_key)(s.as_ptr() as *mut _, k.as_ptr() as *mut _, &mut e) };
+        self.check(e, &format!("remove {section}/{key}"))
+    }
 }
 
 macro_rules! call {
@@ -108,6 +173,7 @@ impl Vr {
             let system = &*(table(IVRSystem_Version)? as *const VR_IVRSystem_FnTable);
             let overlay = &*(table(IVROverlay_Version)? as *const VR_IVROverlay_FnTable);
             let compositor = &*(table(IVRCompositor_Version)? as *const VR_IVRCompositor_FnTable);
+            let settings = &*(table(IVRSettings_Version)? as *const SettingsTable);
             let shutdown = *shutdown;
             Ok(Vr {
                 _lib: lib,
@@ -115,6 +181,7 @@ impl Vr {
                 system,
                 overlay,
                 compositor,
+                settings,
             })
         }
     }
