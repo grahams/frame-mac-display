@@ -78,14 +78,18 @@ don't reach the app.
   *Light* or *Dark*.
 
 **Peek zones** (menu → **Peek zones**): see your real keyboard and mouse without taking the
-headset off. Add a zone and place it over your keyboard (or mouse): it's a faint outline with a
-small bar under it (− / + size, grip to move it, shape, × to remove: tap twice). Look at a zone
+headset off. Add a zone and place it over your keyboard (or mouse). A zone is just a thin, faded
+outline until you point the laser at it; then it turns solid and shows its bar (− / + size, grip
+to move it, shape, × to remove: tap twice). Hold the trigger on the zone to carry it, or push the
+thumbstick while pointing at it to slide it (on a zone lying on the desk, up moves it away from
+you). Look at a zone
 for a moment and Room View comes on, so you see the room there; look away and it goes off again
 (only if a zone turned it on). Zones are saved with each session, and **Bring zones to me** puts
 lost ones back in front of you. Not while the SteamVR dashboard is open.
 Room View is switched by pressing the dashboard's Room View button through Steam's local debug
 port (127.0.0.1:8080, open on the Frame). Test it with `frame-display peek` (shows the state) or
-`frame-display peek on|off`.
+`frame-display peek on|off`; `frame-display peek gaze` prints where you're looking relative to
+each zone for 30 s.
 
 **Headset only:** while **Show Mac Display in Headset** is on and the headset is connected,
 the Mac's own screens go dark: external monitors and Sidecar are disconnected as if unplugged,

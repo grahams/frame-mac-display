@@ -328,6 +328,14 @@ fn night() -> bool {
 /// Set by SIGUSR1 (the dashboard entry while the app runs): bring the menu in front of you.
 static MENU_TO_ME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Asked to stop (SIGTERM from systemd, or Ctrl-C): leave the main loop and clean up (Room
+/// View back off if a peek turned it on, layout saved, overlays removed).
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_quit(_: libc::c_int) {
+    QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 extern "C" fn on_usr1(_: libc::c_int) {
     MENU_TO_ME.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1779,6 +1787,8 @@ fn show(
     let mut peeking = false;
     unsafe {
         libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_quit as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_quit as *const () as libc::sighandler_t);
     }
     let mut hosts: Vec<(String, SocketAddr)> = Vec::new();
     let mut sel_host: Option<String> = layouts.last_host.clone();
@@ -1835,6 +1845,10 @@ fn show(
             let frame_dt = last_tick.elapsed().as_secs_f32().min(0.1);
             last_tick = Instant::now();
             if seconds.is_some_and(|s| start.elapsed().as_secs_f64() > s) || vr.poll_quit() {
+                return Ok(());
+            }
+            if QUIT.load(std::sync::atomic::Ordering::Relaxed) {
+                info!("asked to stop; closing cleanly");
                 return Ok(());
             }
             // Wait briefly for network events, then drain what is queued.
@@ -2222,6 +2236,16 @@ fn show(
                         .iter()
                         .any(|z| peek::looks_at(eye, dir, &z.place, peek::GAZE_MARGIN_M))
                 });
+            if looking != look_since.is_some() {
+                info!(
+                    "peek: {}",
+                    if looking {
+                        "looking at a zone"
+                    } else {
+                        "looked away"
+                    }
+                );
+            }
             if looking {
                 away_since = None;
                 let t = *look_since.get_or_insert(Instant::now());

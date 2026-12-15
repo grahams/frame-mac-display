@@ -364,6 +364,8 @@ fn room_view_thread(rx: Receiver<Cmd>, problem: Arc<Mutex<Option<String>>>) {
                     turned_on |= was == "off";
                     if was == "off" {
                         info!("peek: Room View on");
+                    } else {
+                        info!("peek: Room View was already on (left as it is)");
                     }
                 }
             }
@@ -380,6 +382,9 @@ fn room_view_thread(rx: Receiver<Cmd>, problem: Arc<Mutex<Option<String>>>) {
 
 /// `frame-display peek [on|off]`: read Room View's state through the dashboard bar, or switch it.
 pub fn run_test(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("gaze") {
+        return gaze_test();
+    }
     let mut bar = Bar::open()?;
     let call = match args.first().map(String::as_str) {
         Some("on") => "set(true)",
@@ -391,6 +396,51 @@ pub fn run_test(args: &[String]) -> Result<()> {
     if call != "get()" {
         std::thread::sleep(Duration::from_millis(300));
         println!("now asked to be {}", args[0]);
+    }
+    Ok(())
+}
+
+/// `frame-display peek gaze`: for 30 s, print where the headset looks relative to each saved
+/// zone (to see why a peek does or doesn't happen). Read-only.
+fn gaze_test() -> Result<()> {
+    let vr = Vr::init_overlay()?;
+    let l = layout::Layouts::load();
+    println!(
+        "{} zones; peek {}",
+        l.zones.len(),
+        if l.peek { "on" } else { "off" }
+    );
+    for _ in 0..60 {
+        let dash = vr.dashboard_visible();
+        match vr.hmd_pose() {
+            Some(h) => {
+                let (eye, dir) = gaze(&h);
+                let mut line = format!(
+                    "eye {:.2},{:.2},{:.2} looking {:.2},{:.2},{:.2} dashboard {}",
+                    eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], dash
+                );
+                for (i, z) in l.zones.iter().enumerate() {
+                    match zone_hit(eye, dir, z) {
+                        Some((t, x, y)) => {
+                            line += &format!(
+                                " | zone {i}: {t:.2} m away, {x:+.2} across, {y:+.2} up (half size {:.2}×{:.2}){}",
+                                z.width_m / 2.0,
+                                z.height_m() / 2.0,
+                                if looks_at(eye, dir, z, GAZE_MARGIN_M) {
+                                    " LOOKING"
+                                } else {
+                                    ""
+                                }
+                            )
+                        }
+                        None => line += &format!(" | zone {i}: not in front"),
+                    }
+                }
+                println!("{line}");
+            }
+            None => println!("headset not tracking"),
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
     Ok(())
 }
@@ -411,22 +461,29 @@ pub const GAZE_MARGIN_M: f32 = 0.07;
 /// Whether a ray from `eye` along `dir` passes through the zone (within `margin` of it), and
 /// the zone is no more than 3 m away.
 pub fn looks_at(eye: [f32; 3], dir: [f32; 3], z: &Placement, margin: f32) -> bool {
+    zone_hit(eye, dir, z).is_some_and(|(_, x, y)| {
+        x.abs() <= z.width_m / 2.0 + margin && y.abs() <= z.height_m() / 2.0 + margin
+    })
+}
+
+/// Where a ray from `eye` along `dir` meets the zone's plane: distance, and the point's offset
+/// from the zone's centre (across, up), if it's in front and within 3 m.
+pub fn zone_hit(eye: [f32; 3], dir: [f32; 3], z: &Placement) -> Option<(f32, f32, f32)> {
     let r = z.rotation();
     let col = |c: usize| [r[0][c], r[1][c], r[2][c]];
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let n = col(2);
     let denom = dot(dir, n);
     if denom.abs() < 1e-4 {
-        return false;
+        return None;
     }
     let to = [0, 1, 2].map(|i| z.pos[i] - eye[i]);
     let t = dot(to, n) / denom;
     if !(0.0..=3.0).contains(&t) {
-        return false;
+        return None;
     }
     let hit = [0, 1, 2].map(|i| eye[i] + dir[i] * t - z.pos[i]);
-    let (x, y) = (dot(hit, col(0)), dot(hit, col(1)));
-    x.abs() <= z.width_m / 2.0 + margin && y.abs() <= z.height_m() / 2.0 + margin
+    Some((t, dot(hit, col(0)), dot(hit, col(1))))
 }
 
 /// A new zone: low and ahead, lying back to face you like a keyboard on a desk.
@@ -480,15 +537,30 @@ const B_PLUS: (f32, f32) = (92.0, 176.0);
 const B_GRIP: (f32, f32) = (188.0, 340.0);
 const B_SHAPE: (f32, f32) = (352.0, 436.0);
 const B_REMOVE: (f32, f32) = (444.0, 528.0);
-/// The outline's opacity; its bar's when not pointed at.
-const FRAME_ALPHA: f32 = 0.55;
-const BAR_IDLE_ALPHA: f32 = 0.3;
+/// The thin outline's opacity while you're not working on the zone.
+const FAINT_ALPHA: f32 = 0.35;
+/// How long a zone stays solid after the laser leaves it (time to reach its bar).
+const EDIT_LINGER: Duration = Duration::from_millis(1500);
+/// Thumbstick on a zone: metres per frame at full deflection.
+const STICK_MOVE_M: f32 = 0.006;
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
 
-/// A zone's outline: a rounded frame with corner marks, see-through inside.
+/// A zone's outline, twice, one above the other: on top a thin line (how a zone sits while
+/// you're not working on it), below it the solid frame with corner marks (while you are).
+/// Switching is a change of texture bounds, not an upload. Returns the image and the height
+/// of one version.
 pub fn frame_image(aspect: f32) -> (Vec<u8>, u32) {
     let w = FRAME_PX;
-    let h = ((w as f32 / aspect.max(0.2)).round() as u32).clamp(32, 2048);
+    let h = ((w as f32 / aspect.max(0.2)).round() as u32).clamp(32, 1024);
+    let thin = frame_version(aspect, true);
+    let mut img = thin.0;
+    img.extend(frame_version(aspect, false).0);
+    (img, h)
+}
+
+fn frame_version(aspect: f32, thin: bool) -> (Vec<u8>, u32) {
+    let w = FRAME_PX;
+    let h = ((w as f32 / aspect.max(0.2)).round() as u32).clamp(32, 1024);
     let col = art::themed(LAVENDER);
     let ink = INK;
     let (wf, hf) = (w as f32, h as f32);
@@ -503,6 +575,18 @@ pub fn frame_image(aspect: f32) -> (Vec<u8>, u32) {
                 (py - hf / 2.0).abs() - (hf / 2.0 - r),
             );
             let d = -(qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r);
+            if thin {
+                // a 3 px line just inside the edge
+                let k = (1.0 - ((d - 3.0).abs() - 1.5).clamp(0.0, 1.0)).max(0.0);
+                let o = ((y * w + x) * 4) as usize;
+                img[o..o + 4].copy_from_slice(&[
+                    col[0] as u8,
+                    col[1] as u8,
+                    col[2] as u8,
+                    (k * 255.0) as u8,
+                ]);
+                continue;
+            }
             // a thick lavender band with a thin dark line inside it, so it shows on any room
             let band = (d.clamp(0.0, 1.0)) * (1.0 - ((d - 10.0).clamp(0.0, 1.0)));
             let line = (1.0 - ((d - 10.0).abs() - 1.5).clamp(0.0, 1.0)) * band.max(0.0);
@@ -599,8 +683,12 @@ pub struct Zone {
     bar: OverlayHandle,
     drag: Option<ZoneDrag>,
     remove_armed: Option<Instant>,
-    bar_alpha: f32,
+    /// When the laser was last on the zone or its bar: it's solid (with its bar) until a
+    /// moment after, otherwise a thin faded outline.
     last_hover: Instant,
+    /// Drawn solid (Some(true)) or thin (Some(false)); None: not set up yet.
+    solid: Option<bool>,
+    frame_h: u32,
     shown: bool,
 }
 
@@ -618,16 +706,15 @@ impl Zone {
         vr.set_width(bar, BAR_W_M)?;
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
         vr.set_raw_once(bar, &mut bar_image(false), BAR_PX.0, BAR_PX.1)?;
-        vr.set_alpha(frame, FRAME_ALPHA);
-        vr.set_alpha(bar, BAR_IDLE_ALPHA);
         let mut z = Zone {
             place,
             frame,
             bar,
             drag: None,
             remove_armed: None,
-            bar_alpha: BAR_IDLE_ALPHA,
             last_hover: Instant::now() - Duration::from_secs(10),
+            solid: None,
+            frame_h: 0,
             shown: false,
         };
         z.redraw_frame(vr);
@@ -637,7 +724,32 @@ impl Zone {
 
     fn redraw_frame(&mut self, vr: &Vr) {
         let (mut img, h) = frame_image(self.place.aspect);
-        let _ = vr.set_raw_once(self.frame, &mut img, FRAME_PX, h);
+        let _ = vr.set_raw_once(self.frame, &mut img, FRAME_PX, h * 2);
+        if h != self.frame_h {
+            // the laser on the zone itself: pointing at it, grabbing it, the thumbstick
+            let _ = vr.enable_mouse(self.frame, FRAME_PX as f32, h as f32);
+            self.frame_h = h;
+        }
+        self.solid = None; // set the bounds again
+    }
+
+    /// Thin and faded, or solid with its bar.
+    fn set_solid(&mut self, vr: &Vr, solid: bool) {
+        if self.solid == Some(solid) {
+            return;
+        }
+        if solid {
+            vr.set_texture_bounds(self.frame, 0.0, 0.5, 1.0, 1.0);
+            vr.set_alpha(self.frame, 1.0);
+            if self.shown {
+                let _ = vr.show(self.bar);
+            }
+        } else {
+            vr.set_texture_bounds(self.frame, 0.0, 0.0, 1.0, 0.5);
+            vr.set_alpha(self.frame, FAINT_ALPHA);
+            vr.hide(self.bar);
+        }
+        self.solid = Some(solid);
     }
 
     /// Light/dark changed: draw it again (two uploads, once).
@@ -665,12 +777,14 @@ impl Zone {
         if on == self.shown {
             return;
         }
-        for h in [self.frame, self.bar] {
-            if on {
-                let _ = vr.show(h);
-            } else {
-                vr.hide(h);
+        if on {
+            let _ = vr.show(self.frame);
+            if self.solid == Some(true) {
+                let _ = vr.show(self.bar);
             }
+        } else {
+            vr.hide(self.frame);
+            vr.hide(self.bar);
         }
         self.shown = on;
     }
@@ -689,12 +803,64 @@ impl Zone {
     }
 
     pub fn hovered(&self, vr: &Vr) -> bool {
-        vr.is_hover_target(self.bar)
+        vr.is_hover_target(self.bar) || vr.is_hover_target(self.frame)
     }
 
-    /// Laser input on the bar, carrying the zone while its grip is held, and the bar's fade.
-    pub fn handle(&mut self, vr: &Vr, dt: f32) -> ZoneAction {
+    fn start_drag(&mut self, vr: &Vr, dev: u32) {
+        if let Some(c) = vr.device_pose(dev) {
+            let rc = layout::rotation_of(&c);
+            let cm = c.m;
+            let rel = [0, 1, 2].map(|i| self.place.pos[i] - cm[i][3]);
+            let offset = [0, 1, 2].map(|i| (0..3).map(|r| cm[r][i] * rel[r]).sum());
+            let rot = layout::mat_mul(&layout::transpose(&rc), &self.place.rotation());
+            self.drag = Some(ZoneDrag {
+                device: dev,
+                rot,
+                offset,
+            });
+        }
+    }
+
+    /// Thumbstick: slide the zone in its own plane (left/right across it, up/down along it:
+    /// for a zone lying on the desk, up moves it away from you).
+    fn stick_move(&mut self, vr: &Vr, x: f32, y: f32) {
+        let r = self.place.rotation();
+        for i in 0..3 {
+            self.place.pos[i] += (r[i][0] * x + r[i][1] * y) * STICK_MOVE_M;
+        }
+        self.apply(vr);
+    }
+
+    /// Laser input on the zone and its bar, carrying it while held, and solid or faint.
+    pub fn handle(&mut self, vr: &Vr, _dt: f32) -> ZoneAction {
         let mut action = ZoneAction::None;
+        // the zone itself: pointing at it shows it solid; holding the trigger on it moves it;
+        // the thumbstick slides it
+        while let Some(ev) = vr.poll_overlay_event(self.frame) {
+            let t = ev.eventType;
+            if matches!(
+                t,
+                sys::EVREventType_EVREventType_VREvent_MouseMove
+                    | sys::EVREventType_EVREventType_VREvent_MouseEnter
+                    | sys::EVREventType_EVREventType_VREvent_MouseButtonDown
+                    | sys::EVREventType_EVREventType_VREvent_ScrollSmooth
+            ) {
+                self.last_hover = Instant::now();
+            }
+            if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+                self.start_drag(vr, ev.trackedDeviceIndex);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
+                && self.drag.take().is_some()
+            {
+                action = action.max(ZoneAction::Changed);
+            } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
+                let s = unsafe { ev.data.scroll };
+                if s.xdelta != 0.0 || s.ydelta != 0.0 {
+                    self.stick_move(vr, s.xdelta, s.ydelta);
+                    action = action.max(ZoneAction::Changed);
+                }
+            }
+        }
         while let Some(ev) = vr.poll_overlay_event(self.bar) {
             let t = ev.eventType;
             if matches!(
@@ -728,31 +894,17 @@ impl Zone {
                         let _ = vr.set_raw_once(self.bar, &mut bar_image(true), BAR_PX.0, BAR_PX.1);
                     }
                 } else if within(B_GRIP) {
-                    let dev = ev.trackedDeviceIndex;
-                    if let Some(c) = vr.device_pose(dev) {
-                        let rc = layout::rotation_of(&c);
-                        let cm = c.m;
-                        let rel = [0, 1, 2].map(|i| self.place.pos[i] - cm[i][3]);
-                        let offset = [0, 1, 2].map(|i| (0..3).map(|r| cm[r][i] * rel[r]).sum());
-                        let rot = layout::mat_mul(&layout::transpose(&rc), &self.place.rotation());
-                        self.drag = Some(ZoneDrag {
-                            device: dev,
-                            rot,
-                            offset,
-                        });
-                    }
+                    self.start_drag(vr, ev.trackedDeviceIndex);
                 }
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                 && self.drag.take().is_some()
             {
                 action = action.max(ZoneAction::Changed);
             } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
-                // thumbstick on the bar: up/down resizes
+                // thumbstick on the bar: moves the zone too (size is − / +)
                 let s = unsafe { ev.data.scroll };
-                if s.ydelta != 0.0 {
-                    self.place.width_m = (self.place.width_m * (1.0 + s.ydelta * 0.03))
-                        .clamp(ZONE_MIN_W, ZONE_MAX_W);
-                    self.apply(vr);
+                if s.xdelta != 0.0 || s.ydelta != 0.0 {
+                    self.stick_move(vr, s.xdelta, s.ydelta);
                     action = action.max(ZoneAction::Changed);
                 }
             }
@@ -772,20 +924,10 @@ impl Zone {
             self.place.set_rotation(&r);
             self.apply(vr);
         }
-        // the bar is faint until pointed at
         let solid = self.drag.is_some()
             || self.remove_armed.is_some()
-            || self.last_hover.elapsed() < Duration::from_millis(1200);
-        let target = if solid { 1.0 } else { BAR_IDLE_ALPHA };
-        if self.bar_alpha != target {
-            let step = dt / 0.25;
-            self.bar_alpha = if self.bar_alpha < target {
-                (self.bar_alpha + step).min(target)
-            } else {
-                (self.bar_alpha - step).max(target)
-            };
-            vr.set_alpha(self.bar, self.bar_alpha);
-        }
+            || self.last_hover.elapsed() < EDIT_LINGER;
+        self.set_solid(vr, solid);
         action
     }
 
@@ -861,14 +1003,20 @@ mod tests {
     #[test]
     fn images_draw() {
         let (img, h) = frame_image(2.6);
-        assert_eq!(img.len(), (FRAME_PX * h * 4) as usize);
-        // the middle is see-through, the edge isn't
+        assert_eq!(img.len(), (FRAME_PX * h * 2 * 4) as usize);
+        // both versions: the middle is see-through, the edge isn't; the thin one's line is
+        // thinner
         let a = |x: u32, y: u32| img[((y * FRAME_PX + x) * 4 + 3) as usize];
-        assert_eq!(a(FRAME_PX / 2, h / 2), 0);
-        assert!(a(FRAME_PX / 2, 4) > 100);
+        for top in [0, h] {
+            assert_eq!(a(FRAME_PX / 2, top + h / 2), 0);
+            assert!(a(FRAME_PX / 2, top + 3) > 100);
+        }
+        assert_eq!(a(FRAME_PX / 2, 9), 0, "thin: nothing 9 px in");
+        assert!(a(FRAME_PX / 2, h + 9) > 100, "solid: a thick band");
         let bar = bar_image(false);
         assert_eq!(bar.len(), (BAR_PX.0 * BAR_PX.1 * 4) as usize);
         if let Ok(p) = std::env::var("PEEK_PPM") {
+            let h = h * 2;
             let mut out = format!("P6\n{} {}\n255\n", FRAME_PX, h + BAR_PX.1).into_bytes();
             for y in 0..h + BAR_PX.1 {
                 for x in 0..FRAME_PX {
