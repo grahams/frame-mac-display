@@ -5,6 +5,7 @@
 //! The panel is one raw image, redrawn only when what it shows changes (raw uploads are costly
 //! for the compositor) and at most a few times a second.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -148,10 +149,16 @@ pub struct View {
     /// Peek zones on, and how many the session has.
     pub peek: bool,
     pub zones: usize,
-    /// Zones' faint outlines shown.
-    pub zone_outlines: bool,
     /// Zones are camera windows (else Room View peeks).
     pub zone_windows: bool,
+    /// The immersion page; Full immersion on; its look (index into `immersion::LOOKS`); why it
+    /// can't be shown.
+    pub immersion_page: bool,
+    /// Manage zones is on.
+    pub managing: bool,
+    pub immersion: bool,
+    pub look: usize,
+    pub immersion_problem: Option<String>,
     pub window_problem: Option<String>,
     /// Why Room View can't be switched (Steam's debug port, the dashboard), if it can't.
     pub peek_problem: Option<String>,
@@ -193,9 +200,17 @@ pub enum Hit {
     /// Open the peek zones page; switch them on/off; add one; bring them all in front of you.
     PeekPage,
     PeekToggle,
-    OutlinesToggle,
+    /// Full immersion: its page; on/off (also in the folded header); pick a look; the panel's
+    /// previous / next look.
+    ImmersionPage,
+    ImmersionToggle,
+    Look(usize),
+    LookPrev,
+    LookNext,
     AddZone,
     ZonesToMe,
+    /// Manage zones on/off: zones show their frames and controls only then.
+    ManageZones,
     /// The version row: install the newer release, or check again.
     Update,
     /// Disconnect while the headset is off, or not.
@@ -207,7 +222,7 @@ type Rect = (f32, f32, f32, f32);
 /// Draw the panel: RGBA image, its height, and the tappable areas.
 pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let w = MENU_W_PX as f32;
-    let (shadow, border) = (8.0, 5.0);
+    let shadow = 8.0;
     let inner = (PAD, w - PAD - shadow);
     let mut hits: Vec<(Rect, Hit)> = Vec::new();
     let mut chips: Vec<Chip> = Vec::new();
@@ -250,14 +265,8 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         10.0,
         dot,
     ));
-    labels.push((
-        inner.0 + 54.0,
-        y + HEADER_H / 2.0 + 11.0,
-        text.fit(&title, 30.0, inner.1 - inner.0 - 230.0),
-        30.0,
-        INK,
-    ));
     // folded: the headset's battery, before the grip dots
+    let mut right_edge = inner.1 - 66.0;
     if v.collapsed
         && let Some((pct, charging)) = v.battery
     {
@@ -269,7 +278,32 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
             INK
         };
         labels.push((inner.1 - 72.0 - bw, y + HEADER_H / 2.0 + 10.0, s, 26.0, col));
+        right_edge = inner.1 - 72.0 - bw - 14.0;
     }
+    // the quick toggle for Full immersion (only while connected: otherwise, Connect)
+    let (qs, qfill, qhit) = match &v.conn {
+        Conn::Connected(_) => (
+            "Immerse",
+            if v.immersion { MINT } else { WHITE },
+            Some(Hit::ImmersionToggle),
+        ),
+        Conn::Idle => ("Connect", SKY, Some(Hit::Main)),
+        _ => ("Connecting…", WHITE, None),
+    };
+    let qw = text.width(qs, 22.0) + 32.0;
+    let q = (right_edge - qw, y + 14.0, right_edge, y + HEADER_H - 14.0);
+    chips.push((q.0, q.1, q.2, q.3, 18.0, qfill));
+    labels.push((q.0 + 16.0, q.3 - 15.0, qs.into(), 22.0, INK));
+    if let Some(h) = qhit {
+        hits.push((q, h));
+    }
+    labels.push((
+        inner.0 + 54.0,
+        y + HEADER_H / 2.0 + 11.0,
+        text.fit(&title, 30.0, q.0 - inner.0 - 66.0),
+        30.0,
+        INK,
+    ));
     // grip: six dots, "drag me"
     let cy = y + HEADER_H / 2.0;
     for gx in [inner.1 - 50.0, inner.1 - 34.0] {
@@ -281,7 +315,9 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     // folded, nothing follows the header: no gap under it
     y += HEADER_H + if v.collapsed { 0.0 } else { 22.0 };
 
-    if !v.collapsed && v.peek_page {
+    if !v.collapsed && v.immersion_page {
+        immersion_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed && v.peek_page {
         peek_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
     } else if !v.collapsed && v.presets {
         presets_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
@@ -411,21 +447,24 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP;
-        // peek zones
-        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
-        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::PeekPage));
-        labels.push((inner.0 + 20.0, y + 39.0, "Peek zones".into(), 26.0, INK));
-        let cur = if !v.peek {
-            "Off".to_string()
+        // immersion
+        chips.push((
+            inner.0,
+            y,
+            inner.1,
+            y + ROW_H,
+            14.0,
+            if v.immersion { MINT } else { WHITE },
+        ));
+        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::ImmersionPage));
+        labels.push((inner.0 + 20.0, y + 39.0, "Immersion".into(), 26.0, INK));
+        let cur = if v.immersion {
+            crate::immersion::LOOKS[v.look.min(crate::immersion::LOOKS.len() - 1)]
         } else {
-            match v.zones {
-                0 => "None yet".into(),
-                1 => "1 zone".into(),
-                n => format!("{n} zones"),
-            }
+            "Off"
         };
-        let cw = text.width(&cur, 20.0);
-        labels.push((inner.1 - 56.0 - cw, y + 37.0, cur, 20.0, GREY));
+        let cw = text.width(cur, 20.0);
+        labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP;
         // settings
@@ -517,8 +556,21 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         ));
         y += bh + 6.0;
     }
+    let (img, h_px) = paint_card(text, chips, &segs, labels, y);
+    (img, h_px, hits)
+}
+
+/// The card behind it all, the chips, and the words on them: the image and its height.
+fn paint_card(
+    text: &Text,
+    chips: Vec<Chip>,
+    segs: &[art::Seg],
+    labels: Vec<Label>,
+    y: f32,
+) -> (Vec<u8>, u32) {
+    let w = MENU_W_PX as f32;
+    let (shadow, border) = (8.0, 5.0);
     let h_px = (y + PAD + shadow).ceil() as u32;
-    // the card behind it all
     let mut all: Vec<Chip> = vec![(
         6.0,
         6.0,
@@ -528,7 +580,7 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         CARD,
     )];
     all.extend(chips);
-    let mut img = art::paint(MENU_W_PX, h_px, &all, &segs, 6.0, border);
+    let mut img = art::paint(MENU_W_PX, h_px, &all, segs, 6.0, border);
     for (x, base, s, px, col) in labels {
         // black and grey text follow the theme of what they sit on (pastels keep black)
         let under = art::fill_at(&all[1..], x + 2.0, base - px * 0.3);
@@ -541,7 +593,7 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         };
         text.draw(&mut img, MENU_W_PX, x, base, &s, px, col);
     }
-    (img, h_px, hits)
+    (img, h_px)
 }
 
 type Label = (f32, f32, String, f32, [f32; 3]);
@@ -661,17 +713,15 @@ fn peek_page(
         v.peek,
         Hit::PeekToggle,
     );
-    if !v.zone_windows {
-        row(
-            chips,
-            hits,
-            labels,
-            "Outlines",
-            if v.zone_outlines { "On" } else { "Off" },
-            v.zone_outlines,
-            Hit::OutlinesToggle,
-        );
-    }
+    row(
+        chips,
+        hits,
+        labels,
+        "Manage zones",
+        if v.managing { "On" } else { "Off" },
+        v.managing,
+        Hit::ManageZones,
+    );
     row(
         chips,
         hits,
@@ -703,18 +753,21 @@ fn peek_page(
         *y += 26.0;
     };
     note("Put a zone over your keyboard or mouse.", GREY);
-    if v.zone_windows {
+    if v.immersion {
+        note("Full immersion is on: zones are holes", GREY);
+        note("to the room.", GREY);
+    } else if v.zone_windows {
         note("Each zone is a live window to the room.", GREY);
     } else {
         note("Look at it and the room shows (Room View).", GREY);
     }
-    if v.zone_windows {
-        note("Point at a zone to see its edges.", GREY);
+    if v.managing {
+        note("Trigger on a zone: drag it. Thumbstick: width", GREY);
+        note("and height, or tilt and turn: the button", GREY);
+        note("under it switches. Pull a corner to resize.", GREY);
     } else {
-        note("Outlines show while Room View is on.", GREY);
+        note("Manage zones to move, size or remove them.", GREY);
     }
-    note("Hold the trigger on it to carry it.", GREY);
-    note("Grab a corner curve to resize; × removes it.", GREY);
     if v.zone_windows
         && let Some(p) = &v.window_problem
     {
@@ -737,6 +790,171 @@ fn peek_page(
         INK,
     ));
     *y += bh + 6.0;
+}
+
+/// The immersion page: Full immersion on/off, and its look.
+fn immersion_page(
+    text: &Text,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    use crate::immersion::LOOKS;
+    labels.push((inner.0 + 6.0, *y + 22.0, "IMMERSION".into(), 20.0, GREY));
+    *y += 36.0;
+    // immersion is part of a session: connect first
+    let (name, s, fill, hit) = match &v.conn {
+        Conn::Connected(_) => (
+            "Full immersion",
+            if v.immersion { "On" } else { "Off" },
+            if v.immersion { MINT } else { WHITE },
+            Some(Hit::ImmersionToggle),
+        ),
+        Conn::Idle => ("Connect to immerse", "", SKY, Some(Hit::Main)),
+        _ => ("Connecting…", "", WHITE, None),
+    };
+    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, fill));
+    if let Some(h) = hit {
+        hits.push(((inner.0, *y, inner.1, *y + ROW_H), h));
+    }
+    labels.push((inner.0 + 20.0, *y + 38.0, name.into(), 24.0, INK));
+    let w = text.width(s, 22.0);
+    labels.push((inner.1 - 20.0 - w, *y + 37.0, s.into(), 22.0, INK));
+    *y += ROW_H + ROW_GAP;
+    // peek zones: the windows to your desk
+    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, WHITE));
+    hits.push(((inner.0, *y, inner.1, *y + ROW_H), Hit::PeekPage));
+    labels.push((inner.0 + 20.0, *y + 38.0, "Peek zones".into(), 24.0, INK));
+    let cur = if !v.peek {
+        "Off".to_string()
+    } else {
+        match v.zones {
+            0 => "None yet".into(),
+            1 => "1 zone".into(),
+            n => format!("{n} zones"),
+        }
+    };
+    let cw = text.width(&cur, 20.0);
+    labels.push((inner.1 - 56.0 - cw, *y + 37.0, cur, 20.0, GREY));
+    labels.push((inner.1 - 44.0, *y + 39.0, "›".into(), 30.0, INK));
+    *y += ROW_H + ROW_GAP + 10.0;
+    labels.push((inner.0 + 6.0, *y + 22.0, "LOOK".into(), 20.0, GREY));
+    *y += 36.0;
+    // two columns of looks
+    let gap = 10.0;
+    let cw = (inner.1 - inner.0 - gap) / 2.0;
+    for (i, name) in LOOKS.iter().enumerate() {
+        let x0 = inner.0 + (i % 2) as f32 * (cw + gap);
+        let on = v.look.min(LOOKS.len() - 1) == i;
+        chips.push((x0, *y, x0 + cw, *y + ROW_H, 14.0, if on { SKY } else { WHITE }));
+        hits.push(((x0, *y, x0 + cw, *y + ROW_H), Hit::Look(i)));
+        labels.push((
+            x0 + 18.0,
+            *y + 38.0,
+            text.fit(name, 24.0, cw - 30.0),
+            24.0,
+            INK,
+        ));
+        if i % 2 == 1 || i + 1 == LOOKS.len() {
+            *y += ROW_H + ROW_GAP;
+        }
+    }
+    let mut note = |s: &str, col: [f32; 3]| {
+        labels.push((
+            inner.0 + 6.0,
+            *y + 22.0,
+            text.fit(s, 19.0, inner.1 - inner.0 - 12.0),
+            19.0,
+            col,
+        ));
+        *y += 26.0;
+    };
+    note("Room View stays on, hidden except through", GREY);
+    note("your peek zones: your desk, hands, keyboard.", GREY);
+    if let Some(p) = &v.immersion_problem {
+        note(p, [200.0, 60.0, 70.0]);
+    } else if let Some(p) = &v.peek_problem {
+        note(&format!("Can't switch Room View: {p}"), [200.0, 60.0, 70.0]);
+    }
+    *y += 14.0;
+    let bh = 74.0;
+    chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
+    hits.push(((inner.0, *y, inner.1, *y + bh), Hit::Back));
+    let bw = text.width("Back", 32.0);
+    labels.push((
+        (inner.0 + inner.1) / 2.0 - bw / 2.0,
+        *y + 49.0,
+        "Back".into(),
+        32.0,
+        INK,
+    ));
+    *y += bh + 6.0;
+}
+
+/// The immersion panel, under the menu while Full immersion is on: the look, and peek zones.
+pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
+    use crate::immersion::LOOKS;
+    let w = MENU_W_PX as f32;
+    let shadow = 8.0;
+    let inner = (PAD, w - PAD - shadow);
+    let mut hits: Vec<(Rect, Hit)> = Vec::new();
+    let mut chips: Vec<Chip> = Vec::new();
+    let mut labels: Vec<Label> = Vec::new();
+    let mut y = PAD;
+    labels.push((inner.0 + 6.0, y + 22.0, "FULL IMMERSION".into(), 20.0, GREY));
+    y += 36.0;
+    // ‹ look ›
+    let bw = ROW_H + 10.0;
+    chips.push((inner.0, y, inner.0 + bw, y + ROW_H, 14.0, WHITE));
+    hits.push(((inner.0, y, inner.0 + bw, y + ROW_H), Hit::LookPrev));
+    labels.push((inner.0 + bw / 2.0 - 8.0, y + 41.0, "‹".into(), 34.0, INK));
+    chips.push((inner.1 - bw, y, inner.1, y + ROW_H, 14.0, WHITE));
+    hits.push(((inner.1 - bw, y, inner.1, y + ROW_H), Hit::LookNext));
+    labels.push((inner.1 - bw / 2.0 - 8.0, y + 41.0, "›".into(), 34.0, INK));
+    chips.push((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H, 14.0, SKY));
+    hits.push(((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H), Hit::ImmersionPage));
+    let name = LOOKS[v.look.min(LOOKS.len() - 1)];
+    let nw = text.width(name, 26.0);
+    labels.push(((inner.0 + inner.1) / 2.0 - nw / 2.0, y + 39.0, name.into(), 26.0, INK));
+    y += ROW_H + ROW_GAP;
+    // zones
+    let third = (inner.1 - inner.0 - 20.0) / 3.0;
+    let buttons: [(&str, Hit, [f32; 3]); 3] = [
+        ("+ Zone", Hit::AddZone, WHITE),
+        ("Manage", Hit::ManageZones, if v.managing { MINT } else { WHITE }),
+        ("Exit", Hit::ImmersionToggle, PINK),
+    ];
+    for (i, (s, hit, fill)) in buttons.into_iter().enumerate() {
+        let x0 = inner.0 + i as f32 * (third + 10.0);
+        chips.push((x0, y, x0 + third, y + ROW_H, 14.0, fill));
+        hits.push(((x0, y, x0 + third, y + ROW_H), hit));
+        let tw = text.width(s, 22.0);
+        labels.push((x0 + third / 2.0 - tw / 2.0, y + 37.0, s.into(), 22.0, INK));
+    }
+    y += ROW_H + 4.0;
+    let zones = match v.zones {
+        _ if !v.peek => "Peek zones are off: no windows to your desk.".to_string(),
+        0 => "No peek zones yet: add one over your desk.".to_string(),
+        1 => "1 peek zone: a window to your desk.".to_string(),
+        n => format!("{n} peek zones: windows to your desk."),
+    };
+    labels.push((inner.0 + 6.0, y + 24.0, text.fit(&zones, 19.0, inner.1 - inner.0 - 12.0), 19.0, GREY));
+    y += 30.0;
+    if let Some(p) = v.immersion_problem.as_ref().or(v.peek_problem.as_ref()) {
+        labels.push((
+            inner.0 + 6.0,
+            y + 24.0,
+            text.fit(p, 19.0, inner.1 - inner.0 - 12.0),
+            19.0,
+            [200.0, 60.0, 70.0],
+        ));
+        y += 30.0;
+    }
+    let (img, h_px) = paint_card(text, chips, &[], labels, y);
+    (img, h_px, hits)
 }
 
 /// The settings page: the Mac's (while connected) and the headset's.
@@ -932,15 +1150,65 @@ fn settings_page(
 }
 
 /// The panel in VR.
+/// Draws a menu's images on a thread of its own: drawing takes tens of milliseconds, and the
+/// main loop (every screen's next picture) mustn't wait for it.
+struct Drawer {
+    tx: mpsc::Sender<View>,
+    rx: mpsc::Receiver<Drawn>,
+}
+
+/// A finished drawing: the view it shows, the image, its height, and its tappable areas.
+type Drawn = (View, Vec<u8>, u32, Vec<(Rect, Hit)>);
+
+impl Drawer {
+    fn start(panel: bool) -> Self {
+        let (tx, jobs) = mpsc::channel::<View>();
+        let (done, rx) = mpsc::channel::<Drawn>();
+        let name = if panel { "panel-draw" } else { "menu-draw" };
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let text = Text::new();
+                // (the sender gone: the menu was destroyed)
+                while let Ok(mut v) = jobs.recv() {
+                    // only the newest view matters
+                    while let Ok(newer) = jobs.try_recv() {
+                        v = newer;
+                    }
+                    let t0 = Instant::now();
+                    let (img, h, hits) = if panel {
+                        render_panel(&text, &v)
+                    } else {
+                        render(&text, &v)
+                    };
+                    if t0.elapsed() > Duration::from_millis(100) {
+                        tracing::warn!(
+                            "{name}: {:.0} ms to draw",
+                            t0.elapsed().as_secs_f32() * 1000.0
+                        );
+                    }
+                    if done.send((v, img, h, hits)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Drawer { tx, rx }
+    }
+}
+
 pub struct Menu {
     pub overlay: OverlayHandle,
     pub place: Placement,
-    text: Text,
+    drawer: Drawer,
+    /// The view being drawn now (one at a time).
+    asked: Option<View>,
     hits: Vec<(Rect, Hit)>,
     h_px: u32,
     shown: Option<View>,
     last_upload: Instant,
     drag: Option<MenuDrag>,
+    /// The immersion panel (render_panel), not the main menu.
+    panel: bool,
 }
 
 struct MenuDrag {
@@ -966,16 +1234,57 @@ impl Menu {
         let mut m = Menu {
             overlay,
             place,
-            text: Text::new(),
+            drawer: Drawer::start(false),
+            asked: None,
             hits: Vec::new(),
             h_px: 0,
             shown: None,
             last_upload: Instant::now() - Duration::from_secs(1),
             drag: None,
+            panel: false,
         };
         m.place.width_m = MENU_W_M;
         vr.set_transform(overlay, &m.place.transform())?;
         Ok(m)
+    }
+
+    /// The immersion panel: hangs under the menu (`follow`) while Full immersion is on.
+    pub fn new_panel(vr: &Vr, under: &Menu) -> Result<Self> {
+        let overlay =
+            vr.create_overlay("frame-mac-display.immersion-panel", "Frame Display immersion")?;
+        vr.set_width(overlay, MENU_W_M)?;
+        Ok(Menu {
+            overlay,
+            place: under.place,
+            drawer: Drawer::start(true),
+            asked: None,
+            hits: Vec::new(),
+            h_px: 0,
+            shown: None,
+            last_upload: Instant::now() - Duration::from_secs(1),
+            drag: None,
+            panel: true,
+        })
+    }
+
+    /// The panel's height, metres (0 until it's drawn).
+    pub fn height_m(&self) -> f32 {
+        self.h_px as f32 / MENU_W_PX as f32 * MENU_W_M
+    }
+
+    /// Hang just under `menu`, facing the same way.
+    pub fn follow(&mut self, vr: &Vr, menu: &Menu) {
+        if self.h_px == 0 {
+            return;
+        }
+        let r = menu.place.rotation();
+        let down = menu.height_m() / 2.0 + 0.012 + self.height_m() / 2.0;
+        let mut p = menu.place;
+        p.pos = [0, 1, 2].map(|i| menu.place.pos[i] - r[i][1] * down);
+        if p.pos != self.place.pos || p.rotation() != self.place.rotation() {
+            self.place = p;
+            let _ = vr.set_transform(self.overlay, &self.place.transform());
+        }
     }
 
     /// Where the panel goes the first time: low and to the left, facing you.
@@ -993,24 +1302,42 @@ impl Menu {
     }
 
     /// Redraw if what it shows changed (throttled), and show it.
+    /// Show what `v` says: drawn on the menu's own thread (throttled), uploaded here once
+    /// it's ready (a millisecond or two).
     pub fn update(&mut self, vr: &Vr, v: &View) {
-        if self.shown.as_ref() == Some(v) || self.last_upload.elapsed() < Duration::from_millis(250)
+        match self.drawer.rx.try_recv() {
+            Ok((view, mut img, h, hits)) => {
+                self.asked = None;
+                if vr
+                    .set_raw_once(self.overlay, &mut img, MENU_W_PX, h)
+                    .is_ok()
+                {
+                    if h != self.h_px {
+                        let _ = vr.enable_mouse(self.overlay, MENU_W_PX as f32, h as f32);
+                        self.h_px = h;
+                    }
+                    self.hits = hits;
+                    self.shown = Some(view);
+                    self.last_upload = Instant::now();
+                    let _ = vr.show(self.overlay);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // the drawing thread is gone: start another
+                tracing::warn!("menu drawing stopped; starting again");
+                self.drawer = Drawer::start(self.panel);
+                self.asked = None;
+            }
+        }
+        if self.asked.is_some()
+            || self.shown.as_ref() == Some(v)
+            || self.last_upload.elapsed() < Duration::from_millis(250)
         {
             return;
         }
-        let (mut img, h, hits) = render(&self.text, v);
-        if vr
-            .set_raw_once(self.overlay, &mut img, MENU_W_PX, h)
-            .is_ok()
-        {
-            if h != self.h_px {
-                let _ = vr.enable_mouse(self.overlay, MENU_W_PX as f32, h as f32);
-                self.h_px = h;
-            }
-            self.hits = hits;
-            self.shown = Some(v.clone());
-            self.last_upload = Instant::now();
-            let _ = vr.show(self.overlay);
+        if self.drawer.tx.send(v.clone()).is_ok() {
+            self.asked = Some(v.clone());
         }
     }
 
@@ -1124,8 +1451,12 @@ mod tests {
             peek_page: false,
             peek: true,
             zones: 2,
-            zone_outlines: true,
             zone_windows: false,
+            immersion_page: false,
+            managing: false,
+            immersion: false,
+            look: 0,
+            immersion_problem: None,
             window_problem: None,
             peek_problem: None,
             update: "Update to v9.9.9".into(),
@@ -1141,7 +1472,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
-        assert!(has(Hit::Close) && has(Hit::PeekPage));
+        assert!(has(Hit::Close) && has(Hit::ImmersionPage) && !has(Hit::PeekPage));
         assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
         assert!(has(Hit::Delete(0)), "other sessions can be deleted");
         assert!(!has(Hit::Delete(1)), "not the one in use");
@@ -1149,7 +1480,32 @@ mod tests {
         let mut v = view();
         v.collapsed = true;
         let (_, hf, hits) = render(&t, &v);
-        assert!(hf < 160 && hits.len() == 1, "{hf}");
+        assert!(hf < 160 && hits.len() == 2, "{hf}");
+        // the quick toggle wins over the header (dragging) where they overlap
+        let (r, first) = &hits[0];
+        assert_eq!(*first, Hit::ImmersionToggle);
+        let (cx, cy) = ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0);
+        let tapped = hits
+            .iter()
+            .find(|((x0, y0, x1, y1), _)| cx >= *x0 && cx <= *x1 && cy >= *y0 && cy <= *y1);
+        assert_eq!(tapped.map(|h| &h.1), Some(&Hit::ImmersionToggle));
+        // the immersion page: every look
+        let mut v = view();
+        v.immersion_page = true;
+        let (_, _, hits) = render(&t, &v);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::ImmersionToggle) && has(Hit::PeekPage) && has(Hit::Back));
+        assert!((0..crate::immersion::LOOKS.len()).all(|i| has(Hit::Look(i))));
+        // the panel under the menu
+        let mut v = view();
+        v.immersion = true;
+        v.look = 8;
+        v.immersion_problem = Some("Couldn't start".into());
+        let (img, hp, hits) = render_panel(&t, &v);
+        assert_eq!(img.len(), (MENU_W_PX * hp * 4) as usize);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::LookPrev) && has(Hit::LookNext) && has(Hit::AddZone));
+        assert!(has(Hit::ManageZones) && has(Hit::ImmersionToggle) && has(Hit::ImmersionPage));
         // settings page
         let mut v = view();
         v.settings = true;
@@ -1170,7 +1526,7 @@ mod tests {
         v.peek_problem = Some("Steam's debug port isn't open".into());
         let (_, _, hits) = render(&t, &v);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::OutlinesToggle));
+        assert!(has(Hit::ManageZones));
         assert!(has(Hit::PeekToggle) && has(Hit::AddZone) && has(Hit::ZonesToMe) && has(Hit::Back));
         v.zones = 0;
         let (_, _, hits) = render(&t, &v);

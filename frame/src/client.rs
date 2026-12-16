@@ -1815,9 +1815,19 @@ fn show(
     let mut zones_for: Option<Option<usize>> = None;
     let mut zone_serial: u64 = 0;
     let mut peek_page = false;
+    let mut immersion_page = false;
+    // Manage zones: frames and controls on the zones (otherwise they're out of the way)
+    let mut managing = false;
+    // the immersion panel, under the menu while Full immersion is on
+    let mut panel: Option<Menu> = None;
     // Looking at a zone (since when), looking away (since when), and Room View asked on.
     let (mut look_since, mut away_since) = (None::<Instant>, None::<Instant>);
     let mut peeking = false;
+    // Full immersion (immersion.rs): the surround, while it's on; whether it turned Room View on;
+    // a failure to start it (not retried until it's switched on again).
+    let mut immersion: Option<crate::immersion::Immersion> = None;
+    let mut immersion_room_view = false;
+    let mut immersion_failed: Option<String> = None;
     unsafe {
         libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_quit as *const () as libc::sighandler_t);
@@ -1877,6 +1887,7 @@ fn show(
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
     let mut last_tick = Instant::now();
+    let mut loop_ms: Vec<f32> = Vec::new();
     let result = (|| -> Result<()> {
         loop {
             let frame_dt = last_tick.elapsed().as_secs_f32().min(0.1);
@@ -1890,7 +1901,10 @@ fn show(
             }
             // Wait briefly for network events, then drain what is queued.
             let mut batch = Vec::new();
-            let idle = screens.is_empty() && lively.elapsed() > Duration::from_secs(2);
+            // (Full immersion's holes follow your eyes: never idle while it's on)
+            let idle = screens.is_empty()
+                && immersion.is_none()
+                && lively.elapsed() > Duration::from_secs(2);
             let wait = Duration::from_millis(if idle { 60 } else { 8 });
             match events.recv_timeout(wait) {
                 Ok(e) => batch.push(e),
@@ -1898,6 +1912,9 @@ fn show(
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("network thread ended"),
             }
             batch.extend(events.try_iter());
+            let work_t = Instant::now();
+            // (where a slow pass spent its time: logged when one takes over 100 ms)
+            let mut marks: Vec<(&str, Instant)> = Vec::with_capacity(16);
             for ev in batch {
                 match ev {
                     NetEvent::SelectSession(p) => mac_pick = Some(p),
@@ -2048,6 +2065,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("events", Instant::now()));
             let mut arrange = false;
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
@@ -2272,6 +2290,7 @@ fn show(
                     z.set_place(&vr, p);
                 }
             }
+            marks.push(("screens", Instant::now()));
             // Peek zones: the active session's, shown while peek is on.
             if zones_for != Some(layouts.active) {
                 for z in zones.drain(..) {
@@ -2289,9 +2308,7 @@ fn show(
             let mut remove_zone = None;
             for (i, z) in zones.iter_mut().enumerate() {
                 z.set_shown(&vr, layouts.peek);
-                // the faint outline: Room View peeks only, while Room View is on (camera
-                // windows have no borders); pointing at a zone always brings it up
-                z.set_outline(&vr, layouts.zone_outlines && room_view.is_on());
+                z.set_managing(&vr, managing && layouts.peek);
                 if !layouts.peek {
                     continue;
                 }
@@ -2319,11 +2336,60 @@ fn show(
                 info!("peek zone removed ({} left)", layouts.zones.len());
                 dirty_since.get_or_insert(Instant::now());
             }
-            room_view.watch(layouts.peek && layouts.zone_outlines && !zones.is_empty());
+            room_view.watch(false); // (it showed outlines while Room View was on; they're gone)
+            marks.push(("zones", Instant::now()));
+            // Full immersion: Room View on, the surround drawn around you with the zones as holes.
+            // (peek zones off: still immersed, just no holes)
+            // (part of the session: only while connected)
+            let connected = matches!(conn, Conn::Connected(_));
+            let immersed = connected && layouts.immersion && immersion_failed.is_none();
+            if immersed && immersion.is_none() {
+                match crate::immersion::Immersion::new(&vr, &gpu) {
+                    Ok(im) => {
+                        immersion = Some(im);
+                        if !peeking {
+                            room_view.peek();
+                            immersion_room_view = true;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("full immersion: {e:#}");
+                        immersion_failed = Some(format!("{e:#}"));
+                    }
+                }
+            } else if !immersed && let Some(im) = immersion.take() {
+                im.destroy(&vr, &gpu);
+                if immersion_room_view {
+                    room_view.unpeek();
+                    immersion_room_view = false;
+                }
+            }
+            if let Some(im) = immersion.as_mut() {
+                let places: Vec<_> = if layouts.peek {
+                    zones.iter().map(|z| z.place).collect()
+                } else {
+                    Vec::new()
+                };
+                if let Err(e) =
+                    im.tick(&vr, &gpu, &places, layouts.look)
+                {
+                    warn!("full immersion: {e:#}");
+                    immersion_failed = Some(format!("{e:#}"));
+                    if let Some(im) = immersion.take() {
+                        im.destroy(&vr, &gpu);
+                    }
+                    if immersion_room_view {
+                        room_view.unpeek();
+                        immersion_room_view = false;
+                    }
+                }
+            }
+            marks.push(("immersion", Instant::now()));
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
             let looking = layouts.peek
+                && immersion.is_none()
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
                     let (eye, dir) = peek::gaze(&h);
@@ -2359,6 +2425,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("gaze", Instant::now()));
             // The menu panel.
             let mut want_connect = false;
             let mut want_disconnect: Option<&str> = None;
@@ -2377,7 +2444,23 @@ fn show(
                 }
                 _ => {}
             }
-            for ev in menu.handle(&vr) {
+            // the panel comes and goes with Full immersion
+            let immersed_now = immersion.is_some();
+            if immersed_now && panel.is_none() {
+                match Menu::new_panel(&vr, &menu) {
+                    Ok(p) => panel = Some(p),
+                    Err(e) => warn!("immersion panel: {e:#}"),
+                }
+            } else if !immersed_now
+                && let Some(p) = panel.take()
+            {
+                p.destroy(&vr);
+            }
+            let mut menu_events = menu.handle(&vr);
+            if let Some(p) = panel.as_mut() {
+                menu_events.extend(p.handle(&vr));
+            }
+            for ev in menu_events {
                 match ev {
                     MenuEvent::Moved => {
                         layouts.menu = Some(menu.place);
@@ -2385,14 +2468,56 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::Header) => {}
                     MenuEvent::Tap(Hit::Settings) => settings_page = true,
+                    // the peek zones page is under the immersion page: back goes there
+                    MenuEvent::Tap(Hit::Back) if peek_page => {
+                        peek_page = false;
+                        immersion_page = true;
+                    }
                     MenuEvent::Tap(Hit::Back) => {
                         settings_page = false;
                         presets_page = false;
                         peek_page = false;
+                        immersion_page = false;
                     }
-                    MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
-                    MenuEvent::Tap(Hit::OutlinesToggle) => {
-                        layouts.zone_outlines = !layouts.zone_outlines;
+                    MenuEvent::Tap(Hit::ImmersionPage) => {
+                        (settings_page, presets_page, peek_page) = (false, false, false);
+                        immersion_page = true;
+                        menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
+                    }
+                    MenuEvent::Tap(Hit::Look(i)) => {
+                        layouts.look = i;
+                        if !layouts.immersion && matches!(conn, Conn::Connected(_)) {
+                            layouts.immersion = true;
+                            immersion_failed = None;
+                        }
+                        info!("immersion look: {}", crate::immersion::LOOKS[i]);
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::LookPrev | Hit::LookNext) => {
+                        let n = crate::immersion::LOOKS.len();
+                        let cur = layouts.look.min(n - 1);
+                        layouts.look = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
+                            (cur + 1) % n
+                        } else {
+                            (cur + n - 1) % n
+                        };
+                        info!("immersion look: {}", crate::immersion::LOOKS[layouts.look]);
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::PeekPage) => {
+                        peek_page = true;
+                        immersion_page = false;
+                        menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
+                    }
+                    // (part of the session: connect first)
+                    MenuEvent::Tap(Hit::ImmersionToggle)
+                        if !matches!(conn, Conn::Connected(_)) => {}
+                    MenuEvent::Tap(Hit::ImmersionToggle) => {
+                        layouts.immersion = !layouts.immersion;
+                        if layouts.immersion {
+                            immersion_failed = None; // try again
+                        }
+                        info!("full immersion {}", if layouts.immersion { "on" } else { "off" });
                         dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::PeekToggle) => {
@@ -2400,7 +2525,15 @@ fn show(
                         info!("peek zones {}", if layouts.peek { "on" } else { "off" });
                         dirty_since.get_or_insert(Instant::now());
                     }
+                    MenuEvent::Tap(Hit::ManageZones) => {
+                        managing = !managing;
+                        if managing {
+                            layouts.peek = true;
+                        }
+                        info!("manage zones {}", if managing { "on" } else { "off" });
+                    }
                     MenuEvent::Tap(Hit::AddZone) => {
+                        managing = true; // place the new one
                         // zones belong to a session: start one if there's none yet
                         if layouts.active.is_none() {
                             let i = layouts.new_session();
@@ -2552,6 +2685,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("menu-input", Instant::now()));
             // The headset taken off for a while: disconnect (the Mac gets its windows and
             // screens back); put on again: reconnect.
             if layouts.off_when_removed && worn_checked.elapsed() >= Duration::from_millis(500) {
@@ -2639,6 +2773,7 @@ fn show(
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
+            marks.push(("connection", Instant::now()));
             // light or dark: the setting, else the Mac's, else the headset's, else the clock
             if theme_checked.elapsed() > Duration::from_secs(1) {
                 theme_checked = Instant::now();
@@ -2668,6 +2803,7 @@ fn show(
                 bat_checked = Instant::now();
                 bat = battery();
             }
+            marks.push(("theme+battery", Instant::now()));
             let update_state = updater.state();
             let view = View {
                 peek_page,
@@ -2677,8 +2813,12 @@ fn show(
                 update: update_state.label(),
                 update_ready: matches!(update_state, crate::update::State::Available(_)),
                 off_when_removed: layouts.off_when_removed,
-                zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
+                immersion_page,
+                managing,
+                immersion: layouts.immersion,
+                look: layouts.look,
+                immersion_problem: immersion_failed.clone(),
                 window_problem: None,
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
@@ -2720,7 +2860,13 @@ fn show(
                     ),
                 },
             };
+            marks.push(("view", Instant::now()));
             menu.update(&vr, &view);
+            if let Some(p) = panel.as_mut() {
+                p.update(&vr, &view);
+                p.follow(&vr, &menu);
+            }
+            marks.push(("menu-draw", Instant::now()));
             let busy = menu.dragging()
                 || group.is_some()
                 || icon_drag.is_some()
@@ -2729,6 +2875,7 @@ fn show(
                     .iter()
                     .any(|s| s.drag.is_some() || s.group_device.is_some());
             let on_ours = vr.is_hover_target(menu.overlay)
+                || panel.as_ref().is_some_and(|p| vr.is_hover_target(p.overlay))
                 || vr.is_hover_target(stash)
                 || zones.iter().any(|z| z.hovered(&vr))
                 || screens
@@ -2819,19 +2966,52 @@ fn show(
                 }
                 dirty_since.get_or_insert(Instant::now());
             }
+            marks.push(("arrange", Instant::now()));
             if dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
                 layouts.save();
                 dirty_since = None;
                 // the screens moved: arrange the Mac's displays the same way
                 send_arrangement(&screens, &vr, &ctl);
             }
-            if stat_t.elapsed() >= Duration::from_secs(10) && !screens.is_empty() {
+            marks.push(("save", Instant::now()));
+            // how long each pass works (not counting the wait for the network): a slow pass
+            // holds up the next picture of every screen
+            loop_ms.push(work_t.elapsed().as_secs_f32() * 1000.0);
+            if work_t.elapsed() > Duration::from_millis(100) {
+                let mut prev = work_t;
+                let parts: Vec<String> = marks
+                    .iter()
+                    .map(|(name, t)| {
+                        let ms = t.duration_since(prev).as_secs_f32() * 1000.0;
+                        prev = *t;
+                        format!("{name} {ms:.0}")
+                    })
+                    .filter(|p| !p.ends_with(" 0"))
+                    .collect();
+                warn!(
+                    "slow pass: {:.0} ms ({})",
+                    work_t.elapsed().as_secs_f32() * 1000.0,
+                    parts.join(", ")
+                );
+            }
+            if stat_t.elapsed() >= Duration::from_secs(10)
+                && !screens.is_empty()
+                && !loop_ms.is_empty()
+            {
+                loop_ms.sort_by(f32::total_cmp);
+                let at = |q: f32| loop_ms[((loop_ms.len() - 1) as f32 * q) as usize];
                 info!(
-                    "{} screens, {:.1} frames/s shown",
+                    "{} screens, {:.1} frames/s shown; each pass {:.1} ms (p95 {:.1}, max {:.1})",
                     screens.len(),
-                    shown as f32 / stat_t.elapsed().as_secs_f32()
+                    shown as f32 / stat_t.elapsed().as_secs_f32(),
+                    at(0.5),
+                    at(0.95),
+                    at(1.0)
                 );
                 (shown, stat_t) = (0, Instant::now());
+                loop_ms.clear();
+            } else if loop_ms.len() > 20_000 {
+                loop_ms.clear();
             }
         }
     })();
@@ -2842,10 +3022,16 @@ fn show(
     for z in zones.drain(..) {
         z.destroy(&vr);
     }
-    // a peek that turned Room View on turns it off again
+    if let Some(im) = immersion.take() {
+        im.destroy(&vr, &gpu);
+    }
+    // a peek (or Full immersion) that turned Room View on turns it off again
     room_view.stop();
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);
+    if let Some(p) = panel.take() {
+        p.destroy(&vr);
+    }
     if dirty_since.is_some() {
         layouts.save();
     }

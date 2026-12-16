@@ -493,6 +493,12 @@ pub struct Session {
     /// Peek zones: looking at one shows the real room (Room View) there.
     #[serde(default)]
     pub zones: Vec<Placement>,
+    /// Full immersion, and its look (index into `immersion::LOOKS`): new sessions start
+    /// without it.
+    #[serde(default)]
+    pub immersion: bool,
+    #[serde(default)]
+    pub look: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -553,6 +559,14 @@ pub struct Layouts {
     /// windows, the default.
     #[serde(default)]
     pub zone_peek: bool,
+    /// Full immersion: Room View stays on and Frame Display hides the room except through the
+    /// peek zones, which become windows to the real desk (immersion.rs). The active session's
+    /// (see `Session`), and only while connected.
+    #[serde(default)]
+    pub immersion: bool,
+    /// Full immersion's look: an index into `immersion::LOOKS`.
+    #[serde(default)]
+    pub look: usize,
 }
 
 fn yes() -> bool {
@@ -598,6 +612,8 @@ impl Default for Layouts {
             zone_outlines: true,
             off_when_removed: true,
             zone_peek: false,
+            immersion: false,
+            look: 0,
         }
     }
 }
@@ -655,6 +671,8 @@ impl Layouts {
             self.sessions[i].last_preset = self.last_preset;
             self.sessions[i].menu = self.menu;
             self.sessions[i].zones = self.zones.clone();
+            self.sessions[i].immersion = self.immersion;
+            self.sessions[i].look = self.look;
         }
     }
 
@@ -666,6 +684,8 @@ impl Layouts {
         self.preset = self.sessions[i].preset;
         self.last_preset = self.sessions[i].last_preset;
         self.zones = self.sessions[i].zones.clone();
+        self.immersion = self.sessions[i].immersion;
+        self.look = self.sessions[i].look;
         if self.sessions[i].menu.is_some() {
             self.menu = self.sessions[i].menu;
         }
@@ -697,6 +717,7 @@ impl Layouts {
             Some(a) if a == i => {
                 self.screens.clear();
                 self.zones.clear();
+                self.immersion = false;
                 None
             }
             Some(a) if a > i => Some(a - 1),
@@ -832,6 +853,12 @@ mod tests {
             "switching back keeps its screens"
         );
         assert_eq!(l.zones.len(), 1, "and its zones");
+        l.immersion = true;
+        l.look = 3;
+        l.activate(0);
+        assert!(!l.immersion, "immersion belongs to its session; new ones start without");
+        l.activate(b);
+        assert!(l.immersion && l.look == 3, "and comes back with it");
         l.delete_session(0);
         assert_eq!(l.active, Some(0));
         assert_eq!(l.sessions[0].name, "Session 2");

@@ -23,6 +23,7 @@ const MAX_IMPORTS: u32 = 32;
 static VERT: &[u8] = include_bytes!("../shaders/fullscreen.vert.spv");
 static FRAG: &[u8] = include_bytes!("../shaders/nv12.frag.spv");
 static CAMERA_FRAG: &[u8] = include_bytes!("../shaders/camera.frag.spv");
+pub static SURROUND_FRAG: &[u8] = include_bytes!("../shaders/surround.frag.spv");
 
 /// What a Converter draws with.
 #[derive(Clone, Copy)]
@@ -725,6 +726,354 @@ impl Converter {
             d.destroy_descriptor_set_layout(self.dsl, None);
             d.destroy_sampler(self.sampler, None);
             d.destroy_sampler_ycbcr_conversion(self.conv, None);
+        }
+    }
+}
+
+/// Draws a fragment shader (no camera or video input) into RGBA images for overlays, for Full
+/// immersion's surround. Each "slot" (an overlay) has a ring of output images and one stored
+/// "base" image it may sample (binding 0): the costly part (the look) is drawn into the base
+/// once, and the frequent redraws (the holes) only read it. Drawing never blocks: `submit`
+/// starts it, `poll` hands back the finished images.
+pub struct Painter {
+    sampler: vk::Sampler,
+    dsl: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    /// Per slot: binding 0 is that slot's base.
+    sets: Vec<vk::DescriptorSet>,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    cmd_pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// Per slot: its ring of images and the next one to draw into.
+    slots: Vec<(Vec<Target>, usize)>,
+    bases: Vec<Target>,
+    base_px: u32,
+    /// Drawing under way: the (slot, image) pairs it ends with.
+    in_flight: Option<Vec<(usize, vk::Image)>>,
+    push_size: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Images per slot: the compositor may still be reading the last one while the next is drawn.
+const PAINT_RING: usize = 3;
+
+/// One drawing: into a slot's base (`base_px` square), or into its next output image.
+pub enum Job<'a> {
+    Base(usize, &'a [u8]),
+    Out(usize, &'a [u8]),
+}
+
+impl Painter {
+    pub fn new(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        base_px: u32,
+        slots: usize,
+        frag: &[u8],
+        push_size: u32,
+    ) -> Result<Self> {
+        let d = &gpu.device;
+        unsafe {
+            let sampler = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            let binding = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let dsl = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
+                None,
+            )?;
+            let sizes = [vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: slots as u32,
+            }];
+            let pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(slots as u32)
+                    .pool_sizes(&sizes),
+                None,
+            )?;
+            let dsls = vec![dsl; slots];
+            let sets = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&dsls),
+            )?;
+            let push = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                offset: 0,
+                size: push_size,
+            }];
+            let layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&dsls[..1])
+                    .push_constant_ranges(&push),
+                None,
+            )?;
+            let pipeline = create_pipeline(d, layout, frag)?;
+            let cmd_pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            let cmd = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .command_buffer_count(1),
+            )?[0];
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let mut p = Painter {
+                sampler,
+                dsl,
+                pool,
+                sets,
+                layout,
+                pipeline,
+                cmd_pool,
+                cmd,
+                fence,
+                slots: Vec::new(),
+                bases: Vec::new(),
+                base_px,
+                in_flight: None,
+                push_size,
+                width,
+                height,
+            };
+            for k in 0..slots {
+                let mut ring = Vec::new();
+                for _ in 0..PAINT_RING {
+                    ring.push(create_target(gpu, width, height)?);
+                }
+                p.slots.push((ring, 0));
+                let base = create_target(gpu, base_px, base_px)?;
+                let info = [vk::DescriptorImageInfo {
+                    sampler: p.sampler,
+                    image_view: base.view,
+                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                }];
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(p.sets[k])
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&info)],
+                    &[],
+                );
+                p.bases.push(base);
+            }
+            Ok(p)
+        }
+    }
+
+    /// Drawing under way (submit waits for `poll` to hand it back).
+    pub fn busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Start drawing `jobs`, in order, without waiting for the GPU.
+    pub fn submit(&mut self, gpu: &Gpu, jobs: &[Job]) -> Result<()> {
+        anyhow::ensure!(self.in_flight.is_none(), "still drawing");
+        let d = &gpu.device;
+        let mut outs = Vec::new();
+        unsafe {
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            for job in jobs {
+                let (slot, push, base) = match *job {
+                    Job::Base(s, p) => (s, p, true),
+                    Job::Out(s, p) => (s, p, false),
+                };
+                anyhow::ensure!(push.len() as u32 <= self.push_size, "push constants too big");
+                let (target, w, h) = if base {
+                    (&self.bases[slot], self.base_px, self.base_px)
+                } else {
+                    let (ring, next) = &mut self.slots[slot];
+                    let t = &ring[*next];
+                    *next = (*next + 1) % ring.len();
+                    outs.push((slot, t.image));
+                    (t, self.width, self.height)
+                };
+                let (image, view) = (target.image, target.view);
+                let area = vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent: vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                };
+                let to_att = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(image)
+                    .subresource_range(color_range())];
+                d.cmd_pipeline_barrier2(
+                    self.cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_att),
+                );
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                d.cmd_begin_rendering(
+                    self.cmd,
+                    &vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                        .color_attachments(&att),
+                );
+                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+                d.cmd_set_viewport(
+                    self.cmd,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: w as f32,
+                        height: h as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(self.cmd, 0, &[area]);
+                // (a base drawing doesn't sample: the shader's mode skips it)
+                d.cmd_bind_descriptor_sets(
+                    self.cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.layout,
+                    0,
+                    &[self.sets[slot]],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    self.cmd,
+                    self.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    push,
+                );
+                d.cmd_draw(self.cmd, 3, 1, 0, 0);
+                d.cmd_end_rendering(self.cmd);
+                // a base is read by the shader; an output is copied by SteamVR from
+                // TRANSFER_SRC_OPTIMAL
+                let (layout, stage, access) = if base {
+                    (
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    )
+                } else {
+                    (
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::TRANSFER_READ,
+                    )
+                };
+                let done = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(stage)
+                    .dst_access_mask(access)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(layout)
+                    .image(image)
+                    .subresource_range(color_range())];
+                d.cmd_pipeline_barrier2(
+                    self.cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&done),
+                );
+            }
+            d.end_command_buffer(self.cmd)?;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
+            d.queue_submit2(
+                gpu.queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
+                self.fence,
+            )?;
+        }
+        self.in_flight = Some(outs);
+        Ok(())
+    }
+
+    /// The drawing started by `submit`, if it's finished: each output's slot and its texture
+    /// for `SetOverlayTexture`.
+    pub fn poll(&mut self, gpu: &Gpu) -> Result<Option<Vec<(usize, VRVulkanTextureData_t)>>> {
+        if self.in_flight.is_none() {
+            return Ok(None);
+        }
+        let d = &gpu.device;
+        if !unsafe { d.get_fence_status(self.fence) }? {
+            return Ok(None);
+        }
+        unsafe { d.reset_fences(&[self.fence])? };
+        let outs = self.in_flight.take().unwrap_or_default();
+        Ok(Some(
+            outs.into_iter()
+                .map(|(slot, image)| {
+                    (
+                        slot,
+                        VRVulkanTextureData_t {
+                            m_nImage: image.as_raw(),
+                            m_pDevice: gpu.device.handle().as_raw() as *mut _,
+                            m_pPhysicalDevice: gpu.pdev.as_raw() as *mut _,
+                            m_pInstance: gpu.instance.handle().as_raw() as *mut _,
+                            m_pQueue: gpu.queue.as_raw() as *mut _,
+                            m_nQueueFamilyIndex: gpu.queue_family,
+                            m_nWidth: self.width,
+                            m_nHeight: self.height,
+                            m_nFormat: OUT_FORMAT.as_raw() as u32,
+                            m_nSampleCount: 1,
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn destroy(mut self, gpu: &Gpu) {
+        let d = &gpu.device;
+        unsafe {
+            d.device_wait_idle().ok();
+            let all = self
+                .slots
+                .drain(..)
+                .flat_map(|(ring, _)| ring)
+                .chain(self.bases.drain(..));
+            for t in all {
+                d.destroy_image_view(t.view, None);
+                d.destroy_image(t.image, None);
+                d.free_memory(t.memory, None);
+            }
+            d.destroy_fence(self.fence, None);
+            d.destroy_command_pool(self.cmd_pool, None);
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_pool(self.pool, None);
+            d.destroy_descriptor_set_layout(self.dsl, None);
+            d.destroy_sampler(self.sampler, None);
         }
     }
 }
