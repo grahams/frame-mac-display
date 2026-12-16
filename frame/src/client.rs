@@ -1692,8 +1692,9 @@ struct GroupDrag {
     yaw0: f32,
     /// Every screen's placement at the start, by layout key.
     start: HashMap<String, Placement>,
-    /// The peek zones' placements at the start (they move with the screens).
+    /// The peek zones' and the menu's placements at the start (they move with the screens).
     zones0: Vec<Placement>,
+    menu0: Placement,
     /// Fine re-align with the thumbstick: once used, the hand no longer moves things (its
     /// shake would undo the nudges); everything is its start plus this offset.
     nudge: [f32; 3],
@@ -1815,6 +1816,8 @@ fn show(
     let mut zones_for: Option<Option<usize>> = None;
     let mut zone_serial: u64 = 0;
     let mut peek_page = false;
+    // the immersion page's tab of looks (None: the current look's)
+    let mut look_tab: Option<usize> = None;
     let mut immersion_page = false;
     // Manage zones: frames and controls on the zones (otherwise they're out of the way)
     let mut managing = false;
@@ -2087,6 +2090,7 @@ fn show(
                         yaw0: controller_yaw(&c),
                         start: screens.iter().map(|s| (s.key.clone(), s.place)).collect(),
                         zones0: zones.iter().map(|z| z.place).collect(),
+                        menu0: menu.place,
                         nudge: [0.0; 3],
                         stick: false,
                         facing: [yaw.sin(), yaw.cos()],
@@ -2098,10 +2102,11 @@ fn show(
                     && let Some(g) = group.take()
                 {
                     if g.moved || g.stick {
-                        // the zones moved along: save them too
+                        // the zones and the menu moved along: save them too
                         for (l, z) in layouts.zones.iter_mut().zip(&zones) {
                             *l = z.place;
                         }
+                        layouts.menu = Some(menu.place);
                     }
                     if !g.moved && !g.stick && g.t0.elapsed() < Duration::from_millis(450) {
                         // A tap. Two quick taps: tidy everything into a row.
@@ -2289,9 +2294,21 @@ fn show(
                     p.yaw = p0.yaw + dyaw;
                     z.set_place(&vr, p);
                 }
+                // the menu too (the immersion panel follows the menu)
+                let p0 = g.menu0;
+                let rel = [0, 1, 2].map(|i| p0.pos[i] - g.c0[i]);
+                menu.place.pos = [
+                    now[0] + rel[0] * cs + rel[2] * sn,
+                    now[1] + rel[1],
+                    now[2] - rel[0] * sn + rel[2] * cs,
+                ];
+                menu.place.yaw = p0.yaw + dyaw;
+                let _ = vr.set_transform(menu.overlay, &menu.place.transform());
             }
             marks.push(("screens", Instant::now()));
-            // Peek zones: the active session's, shown while peek is on.
+            // Peek zones: the active session's, shown while peek is on and the screens aren't
+            // tucked away (tucked away, they go too: no peeks, no holes, no frames).
+            let zones_on = layouts.peek && !hidden;
             if zones_for != Some(layouts.active) {
                 for z in zones.drain(..) {
                     z.destroy(&vr);
@@ -2307,9 +2324,9 @@ fn show(
             }
             let mut remove_zone = None;
             for (i, z) in zones.iter_mut().enumerate() {
-                z.set_shown(&vr, layouts.peek);
-                z.set_managing(&vr, managing && layouts.peek);
-                if !layouts.peek {
+                z.set_shown(&vr, zones_on);
+                z.set_managing(&vr, managing && zones_on);
+                if !zones_on {
                     continue;
                 }
                 match z.handle(&vr, frame_dt) {
@@ -2365,7 +2382,7 @@ fn show(
                 }
             }
             if let Some(im) = immersion.as_mut() {
-                let places: Vec<_> = if layouts.peek {
+                let places: Vec<_> = if zones_on {
                     zones.iter().map(|z| z.place).collect()
                 } else {
                     Vec::new()
@@ -2388,7 +2405,7 @@ fn show(
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
-            let looking = layouts.peek
+            let looking = zones_on
                 && immersion.is_none()
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
@@ -2482,6 +2499,7 @@ fn show(
                     MenuEvent::Tap(Hit::ImmersionPage) => {
                         (settings_page, presets_page, peek_page) = (false, false, false);
                         immersion_page = true;
+                        look_tab = None;
                         menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
                     }
                     MenuEvent::Tap(Hit::Look(i)) => {
@@ -2490,18 +2508,24 @@ fn show(
                             layouts.immersion = true;
                             immersion_failed = None;
                         }
-                        info!("immersion look: {}", crate::immersion::LOOKS[i]);
+                        info!("immersion look: {}", crate::immersion::look_name(i));
                         dirty_since.get_or_insert(Instant::now());
                     }
+                    MenuEvent::Tap(Hit::LookTab(t)) => look_tab = Some(t),
                     MenuEvent::Tap(Hit::LookPrev | Hit::LookNext) => {
-                        let n = crate::immersion::LOOKS.len();
-                        let cur = layouts.look.min(n - 1);
-                        layouts.look = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
-                            (cur + 1) % n
+                        // through the current look's tab
+                        use crate::immersion::{look_count, look_tab as tab_of, tab_looks};
+                        let cur = layouts.look.min(look_count() - 1);
+                        let looks = tab_looks(tab_of(cur));
+                        let n = looks.len();
+                        let at = looks.iter().position(|&l| l == cur).unwrap_or(0);
+                        let next = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
+                            (at + 1) % n
                         } else {
-                            (cur + n - 1) % n
+                            (at + n - 1) % n
                         };
-                        info!("immersion look: {}", crate::immersion::LOOKS[layouts.look]);
+                        layouts.look = looks[next];
+                        info!("immersion look: {}", crate::immersion::look_name(layouts.look));
                         dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::PeekPage) => {
@@ -2818,6 +2842,8 @@ fn show(
                 managing,
                 immersion: layouts.immersion,
                 look: layouts.look,
+                look_tab: look_tab.unwrap_or_else(|| crate::immersion::look_tab(layouts.look)),
+                immersion_status: immersion.as_ref().and_then(|im| im.status()),
                 immersion_problem: immersion_failed.clone(),
                 window_problem: None,
                 battery: bat,
